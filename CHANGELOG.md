@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## v0.35.7 - 2026-11-29
+
+- Keep NYSE holiday and early-close dates on the stack.
+- `normal_cdf` returns immediately outside `[-38.5, 9)` and shortens the far-tail continued fraction. The checked grid stays within `1e-15` of the previous 200-step tail.
+- Share one BJS-2002 `±tau` bivariate table for the process, and store reciprocal `cos²` weights.
+- Prepare BJS-2002 call boundaries and European call terms once per leg. Puts still transform with the live spot.
+- `OptionStrategy` caches prepared legs. `use_rate_curve` rebuilds valuation-only legs instead of dropping them. Non-finite years and negative spots fail closed.
+- Cache identity includes option right and compares fields directly. A valuation-only strategy rejects `greeks_at`.
+
 ## v0.35.6 - 2026-11-29
 
 - Pin the Rust toolchain to 1.100.1.

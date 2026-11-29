@@ -1,5 +1,4 @@
 use chrono::{Datelike, Duration, NaiveDate, Timelike, Weekday};
-use std::collections::HashSet;
 
 use crate::clock::{minutes_from_hhmm, now, parse_naive_date, parse_naive_timestamp, today};
 use crate::error::{TimeError, TimeResult};
@@ -53,43 +52,53 @@ fn easter_date(year: i32) -> NaiveDate {
     NaiveDate::from_ymd_opt(year, month as u32, day as u32).unwrap()
 }
 
-fn holiday_dates_for_year(year: i32) -> HashSet<NaiveDate> {
-    let mut holidays = HashSet::new();
-    holidays.insert(observed_fixed_holiday(year, 1, 1));
-    holidays.insert(nth_weekday(year, 1, Weekday::Mon, 3));
-    holidays.insert(nth_weekday(year, 2, Weekday::Mon, 3));
-    holidays.insert(easter_date(year) - Duration::days(2));
-    holidays.insert(last_weekday(year, 5, Weekday::Mon));
-    holidays.insert(observed_fixed_holiday(year, 6, 19));
-    holidays.insert(observed_fixed_holiday(year, 7, 4));
-    holidays.insert(nth_weekday(year, 9, Weekday::Mon, 1));
-    holidays.insert(nth_weekday(year, 11, Weekday::Thu, 4));
-    holidays.insert(observed_fixed_holiday(year, 12, 25));
-    holidays
+fn holiday_dates_for_year(year: i32) -> [NaiveDate; 10] {
+    [
+        observed_fixed_holiday(year, 1, 1),
+        nth_weekday(year, 1, Weekday::Mon, 3),
+        nth_weekday(year, 2, Weekday::Mon, 3),
+        easter_date(year) - Duration::days(2),
+        last_weekday(year, 5, Weekday::Mon),
+        observed_fixed_holiday(year, 6, 19),
+        observed_fixed_holiday(year, 7, 4),
+        nth_weekday(year, 9, Weekday::Mon, 1),
+        nth_weekday(year, 11, Weekday::Thu, 4),
+        observed_fixed_holiday(year, 12, 25),
+    ]
 }
 
-fn early_close_dates_for_year(year: i32) -> HashSet<NaiveDate> {
-    let mut early_close = HashSet::new();
+fn date_listed(dates: &[NaiveDate], date: NaiveDate) -> bool {
+    dates.iter().any(|item| *item == date)
+}
+
+fn early_close_dates_for_year(year: i32) -> ([NaiveDate; 3], usize) {
+    let holidays = holiday_dates_for_year(year);
+    let mut early_close = [holidays[0]; 3];
+    let mut count = 0;
+    let mut push = |date: NaiveDate| {
+        early_close[count] = date;
+        count += 1;
+    };
 
     let thanksgiving = nth_weekday(year, 11, Weekday::Thu, 4);
     let black_friday = thanksgiving + Duration::days(1);
-    if is_weekday(black_friday) && !holiday_dates_for_year(year).contains(&black_friday) {
-        early_close.insert(black_friday);
+    if is_weekday(black_friday) && !date_listed(&holidays, black_friday) {
+        push(black_friday);
     }
 
     let independence_holiday = observed_fixed_holiday(year, 7, 4);
     let independence_eve = add_trading_days_from(independence_holiday, -1);
     if independence_eve.year() == year {
-        early_close.insert(independence_eve);
+        push(independence_eve);
     }
 
     if let Some(christmas_eve) = NaiveDate::from_ymd_opt(year, 12, 24) {
-        if is_weekday(christmas_eve) && !holiday_dates_for_year(year).contains(&christmas_eve) {
-            early_close.insert(christmas_eve);
+        if is_weekday(christmas_eve) && !date_listed(&holidays, christmas_eve) {
+            push(christmas_eve);
         }
     }
 
-    early_close
+    (early_close, count)
 }
 
 fn is_weekday(date: NaiveDate) -> bool {
@@ -113,11 +122,12 @@ fn add_trading_days_from(mut date: NaiveDate, days: i32) -> NaiveDate {
 }
 
 pub(crate) fn is_market_holiday_naive(date: NaiveDate) -> bool {
-    holiday_dates_for_year(date.year()).contains(&date)
+    date_listed(&holiday_dates_for_year(date.year()), date)
 }
 
 pub(crate) fn is_early_close_naive(date: NaiveDate) -> bool {
-    early_close_dates_for_year(date.year()).contains(&date)
+    let (dates, count) = early_close_dates_for_year(date.year());
+    date_listed(&dates[..count], date)
 }
 
 pub(crate) fn is_trading_date_naive(date: NaiveDate) -> bool {

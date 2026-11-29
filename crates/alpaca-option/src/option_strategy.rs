@@ -22,6 +22,69 @@ const CONTRACT_MULTIPLIER: f64 = 100.0;
 #[derive(Clone, Debug, PartialEq)]
 struct PreparedRateCurve(Arc<[RiskFreeRatePoint]>);
 
+#[derive(Clone, Debug)]
+struct CachedValuationLeg {
+    qty: f64,
+    strike: f64,
+    years: f64,
+    volatility: f64,
+    option_right: OptionRight,
+    contract: String,
+    model: crate::math::american::PreparedDefaultModel,
+}
+
+impl CachedValuationLeg {
+    fn matches_position(&self, position: &OptionPosition) -> bool {
+        let volatility_matches = self.years <= 0.0
+            || same_bits(self.volatility, position.snapshot.implied_volatility);
+        self.contract == position.contract
+            && self.qty == f64::from(position.qty)
+            && position.option_right.as_ref() == Some(&self.option_right)
+            && same_bits(self.strike, position.strike)
+            && same_bits(self.years, position.valuation_years)
+            && volatility_matches
+    }
+}
+
+fn same_bits(left: f64, right: Option<f64>) -> bool {
+    right.is_some_and(|value| value.to_bits() == left.to_bits())
+}
+
+#[derive(Clone, Debug, Default)]
+struct ValuationCache {
+    ready: bool,
+    /// `false` means the cache is the pricing source, even if `positions` is empty.
+    /// `true` means the cache must still match the current positions.
+    follows_positions: bool,
+    legs: Vec<CachedValuationLeg>,
+}
+
+/// Skipped by `PartialEq`, serde, and ts-rs. Rebuilt by `prepare` and `use_rate_curve`.
+#[derive(Clone, Debug)]
+struct EqSkip<T>(T);
+
+impl<T> PartialEq for EqSkip<T> {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl<T: Default> Default for EqSkip<T> {
+    fn default() -> Self {
+        Self(T::default())
+    }
+}
+
+/// One already-parsed leg for [`OptionStrategy::prepare_valuation`].
+#[derive(Clone, Debug)]
+pub struct ValuationLeg {
+    pub qty: f64,
+    pub strike: f64,
+    pub years: f64,
+    pub volatility: f64,
+    pub option_right: OptionRight,
+}
+
 impl Default for PreparedRateCurve {
     fn default() -> Self {
         Self(rate::active_curve())
@@ -203,6 +266,9 @@ pub struct OptionStrategy {
     #[serde(skip)]
     #[ts(skip)]
     rate_curve: PreparedRateCurve,
+    #[serde(skip)]
+    #[ts(skip)]
+    valuation: EqSkip<ValuationCache>,
 }
 
 fn ensure_finite(code: &'static str, name: &str, value: f64) -> OptionResult<()> {
@@ -660,32 +726,17 @@ impl OptionStrategy {
 
     /// Replace the curve copied at `prepare`. Later active-curve installs do not affect it.
     pub fn use_rate_curve(&mut self, curve: &[RiskFreeRatePoint]) -> OptionResult<()> {
-        if curve.len() < 2 {
-            return Err(OptionError::new(
-                "invalid_risk_free_rate_curve",
-                "risk-free curve must contain at least two points",
-            ));
-        }
-        let mut previous_years = f64::NEG_INFINITY;
-        for point in curve {
-            if !point.years.is_finite() || point.years <= previous_years {
-                return Err(OptionError::new(
-                    "invalid_risk_free_rate_curve",
-                    format!(
-                        "curve years must be finite and strictly increasing: {}",
-                        point.years
-                    ),
-                ));
-            }
-            if !point.rate.is_finite() || point.rate <= 0.0 || point.rate >= 1.0 {
-                return Err(OptionError::new(
-                    "invalid_risk_free_rate_curve",
-                    format!("curve rate must be in (0, 1): {}", point.rate),
-                ));
-            }
-            previous_years = point.years;
-        }
-        self.rate_curve = PreparedRateCurve(std::sync::Arc::<[RiskFreeRatePoint]>::from(curve));
+        validate_rate_curve(curve)?;
+        let next_curve = PreparedRateCurve(Arc::<[RiskFreeRatePoint]>::from(curve));
+        let next_valuation = if !self.valuation.0.ready {
+            ValuationCache::default()
+        } else if !self.valuation.0.follows_positions {
+            self.build_valuation_cache_from_legs(&next_curve)?
+        } else {
+            self.build_valuation_cache_from_positions(&next_curve)?
+        };
+        self.rate_curve = next_curve;
+        self.valuation = EqSkip(next_valuation);
         Ok(())
     }
 
@@ -765,7 +816,10 @@ impl OptionStrategy {
             entry_cost,
             dividend_yield,
             rate_curve: PreparedRateCurve(rate::active_curve()),
+            valuation: EqSkip::default(),
         };
+        strategy.valuation =
+            EqSkip(strategy.build_valuation_cache_from_positions(&strategy.rate_curve)?);
         strategy.calculate_value();
         strategy.calculate_spread();
         strategy.calculate_pnl();
@@ -778,13 +832,414 @@ impl OptionStrategy {
     }
 
     pub fn mark_value_at(&self, underlying_price: f64) -> OptionResult<f64> {
-        Ok(Self::mark_value_prepared(
-            &self.positions,
+        let option_value = if self.valuation_cache_current() {
+            self.cached_option_value(underlying_price)?
+        } else {
+            Self::mark_value_prepared(
+                &self.positions,
+                underlying_price,
+                self.dividend_yield,
+                &self.rate_curve,
+            )?
+        };
+        Ok(option_value * f64::from(self.qty) + self.stock_value_at_f64(underlying_price))
+    }
+
+    /// Model delta at `underlying_price`, including strategy quantity and stock.
+    pub fn delta_at(&self, underlying_price: f64) -> OptionResult<f64> {
+        let mut delta = if self.valuation_cache_current() {
+            self.cached_option_delta(underlying_price)?
+        } else {
+            Self::finite_difference_delta(
+                &self.positions,
+                underlying_price,
+                self.dividend_yield,
+                &self.rate_curve,
+            )?
+        };
+        delta *= f64::from(self.qty);
+        delta += f64::from(self.stock_qty);
+        Ok(delta)
+    }
+
+    /// PnL and model delta from one three-price finite difference per live leg.
+    pub fn pnl_and_delta_at(&self, underlying_price: f64) -> OptionResult<(f64, f64)> {
+        if !self.valuation_cache_current() {
+            let (option_value, option_delta) = Self::finite_difference_price_and_delta(
+                &self.positions,
+                underlying_price,
+                self.dividend_yield,
+                &self.rate_curve,
+            )?;
+            let mark =
+                option_value * f64::from(self.qty) + self.stock_value_at_f64(underlying_price);
+            let pnl = mark - self.effective_entry_cost().to_f64().unwrap_or(0.0);
+            let delta = option_delta * f64::from(self.qty) + f64::from(self.stock_qty);
+            return Ok((pnl, delta));
+        }
+        let (option_value, option_delta) = self.cached_option_price_and_delta(underlying_price)?;
+        let mark = option_value * f64::from(self.qty) + self.stock_value_at_f64(underlying_price);
+        let pnl = mark - self.effective_entry_cost().to_f64().unwrap_or(0.0);
+        let delta = option_delta * f64::from(self.qty) + f64::from(self.stock_qty);
+        Ok((pnl, delta))
+    }
+
+    /// Build a pricing-only strategy from parsed legs and a shared curve.
+    ///
+    /// Skips snapshot clones, OCC parsing, the process-wide curve lock, and the
+    /// quote value / spread / pnl rollup. `positions` stays empty; mark and delta
+    /// read the leg cache.
+    pub fn prepare_valuation(
+        legs: &[ValuationLeg],
+        qty: i32,
+        entry_cost: f64,
+        dividend_yield: f64,
+        rate_curve: Arc<[RiskFreeRatePoint]>,
+    ) -> OptionResult<Self> {
+        let qty = Self::validate_strategy_qty(qty)?;
+        ensure_finite("invalid_strategy_payoff_input", "entry_cost", entry_cost)?;
+        ensure_finite(
+            "invalid_strategy_payoff_input",
+            "dividend_yield",
+            dividend_yield,
+        )?;
+        validate_rate_curve(&rate_curve)?;
+        let mut strategy = Self {
+            positions: Vec::new(),
+            qty,
+            underlying_price: 0.0,
+            greeks: Greeks::default(),
+            cost: alpaca_core::decimal::from_f64(entry_cost, 2),
+            value: Decimal::ZERO,
+            pnl: Decimal::ZERO,
+            cashflow: None,
+            stock_qty: 0,
+            stock_cashflow: Decimal::ZERO,
+            spread: None,
+            spread_rate: None,
+            max_profit: None,
+            max_loss: None,
+            buying_power: None,
+            break_even_points: Vec::new(),
+            realtime_break_even_points: Vec::new(),
+            break_even_low_open: false,
+            break_even_high_open: false,
+            break_even_low_distance_percent: 0.0,
+            break_even_high_distance_percent: 0.0,
+            break_even_width: None,
+            break_even_width_percent: 0.0,
+            realtime_break_even_low_open: false,
+            realtime_break_even_high_open: false,
+            realtime_break_even_low_distance_percent: 0.0,
+            realtime_break_even_high_distance_percent: 0.0,
+            realtime_break_even_width: None,
+            realtime_break_even_width_percent: 0.0,
+            realtime_max_profit_price: None,
+            realtime_max_profit: None,
+            realtime_max_profit_unit_value: None,
+            pnl_at_expire: None,
+            short_expire_delta: None,
+            short_expiration: None,
+            long_expiration: None,
+            short_dte: None,
+            long_dte: None,
+            win_rate: None,
+            theta_rate: None,
+            theta_total: None,
+            score: None,
+            rank: None,
+            url: None,
+            entry_cost,
+            dividend_yield,
+            rate_curve: PreparedRateCurve(rate_curve),
+            valuation: EqSkip::default(),
+        };
+        let mut cached = Vec::with_capacity(legs.len());
+        for leg in legs {
+            ensure_finite("invalid_strategy_payoff_input", "leg.qty", leg.qty)?;
+            if leg.qty == 0.0 {
+                return Err(OptionError::new(
+                    "invalid_strategy_payoff_input",
+                    "quantity must not be zero",
+                ));
+            }
+            cached.push(Self::cached_leg(
+                leg.qty,
+                leg.strike,
+                leg.years,
+                leg.volatility,
+                leg.option_right.clone(),
+                dividend_yield,
+                &strategy.rate_curve,
+                "",
+            )?);
+        }
+        strategy.valuation = EqSkip(ValuationCache {
+            ready: true,
+            follows_positions: false,
+            legs: cached,
+        });
+        Ok(strategy)
+    }
+
+    fn cached_leg(
+        qty: f64,
+        strike: f64,
+        years: f64,
+        volatility: f64,
+        option_right: OptionRight,
+        dividend_yield: f64,
+        rate_curve: &[RiskFreeRatePoint],
+        contract: &str,
+    ) -> OptionResult<CachedValuationLeg> {
+        ensure_finite("invalid_strategy_payoff_input", "years", years)?;
+        ensure_positive("invalid_strategy_payoff_input", "contract.strike", strike)?;
+        let volatility = if years <= 0.0 { 0.0 } else { volatility };
+        if years > 0.0 {
+            ensure_positive(
+                "invalid_strategy_payoff_input",
+                "implied_volatility",
+                volatility,
+            )?;
+        }
+        let rate = if years <= 0.0 {
+            0.0
+        } else {
+            rate::rate_on_curve(rate_curve, years)
+        };
+        Ok(CachedValuationLeg {
+            qty,
+            strike,
+            years,
+            volatility,
+            option_right: option_right.clone(),
+            contract: contract.to_string(),
+            model: crate::math::american::PreparedDefaultModel::prepare(
+                strike,
+                years,
+                rate,
+                dividend_yield,
+                volatility,
+                option_right,
+            )?,
+        })
+    }
+
+    fn build_valuation_cache_from_legs(
+        &self,
+        rate_curve: &[RiskFreeRatePoint],
+    ) -> OptionResult<ValuationCache> {
+        let mut legs = Vec::with_capacity(self.valuation.0.legs.len());
+        for leg in &self.valuation.0.legs {
+            legs.push(Self::cached_leg(
+                leg.qty,
+                leg.strike,
+                leg.years,
+                leg.volatility,
+                leg.option_right.clone(),
+                self.dividend_yield,
+                rate_curve,
+                &leg.contract,
+            )?);
+        }
+        Ok(ValuationCache {
+            ready: true,
+            follows_positions: false,
+            legs,
+        })
+    }
+
+    fn build_valuation_cache_from_positions(
+        &self,
+        rate_curve: &[RiskFreeRatePoint],
+    ) -> OptionResult<ValuationCache> {
+        if self.positions.is_empty() {
+            return Ok(ValuationCache::default());
+        }
+        let mut legs = Vec::with_capacity(self.positions.len());
+        for position in &self.positions {
+            let option_right = Self::prepared_option_right(position)?;
+            let strike = Self::prepared_strike(position)?;
+            let years = Self::prepared_years(position)?;
+            let volatility = if years <= 0.0 {
+                0.0
+            } else {
+                Self::prepared_implied_volatility(position)?
+            };
+            legs.push(Self::cached_leg(
+                f64::from(position.qty),
+                strike,
+                years,
+                volatility,
+                option_right,
+                self.dividend_yield,
+                rate_curve,
+                &position.contract,
+            )?);
+        }
+        Ok(ValuationCache {
+            ready: true,
+            follows_positions: true,
+            legs,
+        })
+    }
+
+    fn valuation_cache_current(&self) -> bool {
+        let cache = &self.valuation.0;
+        if !cache.ready {
+            return false;
+        }
+        if !cache.follows_positions {
+            return true;
+        }
+        cache.legs.len() == self.positions.len()
+            && cache
+                .legs
+                .iter()
+                .zip(&self.positions)
+                .all(|(leg, position)| leg.matches_position(position))
+    }
+
+    fn finite_difference_delta(
+        positions: &[OptionPosition],
+        underlying_price: f64,
+        dividend_yield: f64,
+        rate_curve: &[RiskFreeRatePoint],
+    ) -> OptionResult<f64> {
+        Self::finite_difference_eval(
+            positions,
             underlying_price,
-            self.dividend_yield,
-            &self.rate_curve,
-        )? * f64::from(self.qty)
-            + self.stock_value_at_f64(underlying_price))
+            dividend_yield,
+            rate_curve,
+            false,
+        )
+        .map(|(_, delta)| delta)
+    }
+
+    fn finite_difference_price_and_delta(
+        positions: &[OptionPosition],
+        underlying_price: f64,
+        dividend_yield: f64,
+        rate_curve: &[RiskFreeRatePoint],
+    ) -> OptionResult<(f64, f64)> {
+        Self::finite_difference_eval(
+            positions,
+            underlying_price,
+            dividend_yield,
+            rate_curve,
+            true,
+        )
+    }
+
+    fn finite_difference_eval(
+        positions: &[OptionPosition],
+        underlying_price: f64,
+        dividend_yield: f64,
+        rate_curve: &[RiskFreeRatePoint],
+        include_value: bool,
+    ) -> OptionResult<(f64, f64)> {
+        ensure_positive(
+            "invalid_strategy_payoff_input",
+            "underlying_price",
+            underlying_price,
+        )?;
+        let step = 0.01;
+        let mut value = 0.0;
+        let mut delta = 0.0;
+        for position in positions {
+            let option_right = Self::prepared_option_right(position)?;
+            let strike = Self::prepared_strike(position)?;
+            let years = Self::prepared_years(position)?;
+            let quantity = f64::from(position.qty) * CONTRACT_MULTIPLIER;
+            if years <= 0.0 {
+                if include_value {
+                    let price =
+                        pricing::intrinsic_value(underlying_price, strike, option_right.as_str())?;
+                    value += price * quantity;
+                }
+                let leg_delta = match option_right {
+                    OptionRight::Call if underlying_price >= strike => 1.0,
+                    OptionRight::Call => 0.0,
+                    OptionRight::Put if underlying_price < strike => -1.0,
+                    OptionRight::Put => 0.0,
+                };
+                delta += leg_delta * quantity;
+                continue;
+            }
+            let volatility = Self::prepared_implied_volatility(position)?;
+            let rate = rate::rate_on_curve(rate_curve, years);
+            let input = crate::BlackScholesInput {
+                spot: underlying_price,
+                strike,
+                years,
+                rate,
+                dividend_yield,
+                volatility,
+                option_right,
+            };
+            if include_value {
+                value += pricing::price_default(&input)? * quantity;
+            }
+            let up = pricing::price_default(&crate::BlackScholesInput {
+                spot: underlying_price + step,
+                ..input.clone()
+            })?;
+            let down = pricing::price_default(&crate::BlackScholesInput {
+                spot: underlying_price - step,
+                ..input
+            })?;
+            delta += ((up - down) / (2.0 * step)) * quantity;
+        }
+        Ok((value, delta))
+    }
+
+    fn cached_option_value(&self, underlying_price: f64) -> OptionResult<f64> {
+        ensure_finite(
+            "invalid_strategy_payoff_input",
+            "underlying_price",
+            underlying_price,
+        )?;
+        if underlying_price < 0.0 {
+            return Err(OptionError::new(
+                "invalid_strategy_payoff_input",
+                format!("underlying_price must be non-negative: {underlying_price}"),
+            ));
+        }
+        let mut total = 0.0;
+        for leg in &self.valuation.0.legs {
+            total += leg.model.price(underlying_price)? * leg.qty * CONTRACT_MULTIPLIER;
+        }
+        Ok(total)
+    }
+
+    fn cached_option_delta(&self, underlying_price: f64) -> OptionResult<f64> {
+        ensure_positive(
+            "invalid_strategy_payoff_input",
+            "underlying_price",
+            underlying_price,
+        )?;
+        let mut total = 0.0;
+        for leg in &self.valuation.0.legs {
+            total += leg.model.delta(underlying_price)? * leg.qty * CONTRACT_MULTIPLIER;
+        }
+        Ok(total)
+    }
+
+    fn cached_option_price_and_delta(&self, underlying_price: f64) -> OptionResult<(f64, f64)> {
+        ensure_positive(
+            "invalid_strategy_payoff_input",
+            "underlying_price",
+            underlying_price,
+        )?;
+        let mut value = 0.0;
+        let mut delta = 0.0;
+        for leg in &self.valuation.0.legs {
+            let (leg_price, leg_delta) = leg.model.price_and_delta(underlying_price)?;
+            let quantity = leg.qty * CONTRACT_MULTIPLIER;
+            value += leg_price * quantity;
+            delta += leg_delta * quantity;
+        }
+        Ok((value, delta))
     }
 
     pub fn positions(&self) -> &[OptionPosition] {
@@ -1043,22 +1498,57 @@ impl OptionStrategy {
         )?;
 
         let lower_value = self.pnl_at(lower_bound)?;
+        let upper_value = self.pnl_at(upper_bound)?;
+        self.break_even_between_with_values(
+            lower_bound,
+            upper_bound,
+            lower_value,
+            upper_value,
+            Some(tolerance),
+            Some(max_iterations),
+        )
+    }
+
+    /// Same root as [`Self::break_even_between`] when the endpoint PnLs are already known.
+    pub fn break_even_between_with_values(
+        &self,
+        lower_bound: f64,
+        upper_bound: f64,
+        lower_value: f64,
+        upper_value: f64,
+        tolerance: Option<f64>,
+        max_iterations: Option<usize>,
+    ) -> OptionResult<Option<f64>> {
+        let (tolerance, max_iterations) = Self::validate_break_even_bracket_params(
+            lower_bound,
+            upper_bound,
+            tolerance,
+            max_iterations,
+        )?;
+        ensure_finite(
+            "invalid_strategy_payoff_input",
+            "lower_value",
+            lower_value,
+        )?;
+        ensure_finite(
+            "invalid_strategy_payoff_input",
+            "upper_value",
+            upper_value,
+        )?;
         if lower_value.abs() <= tolerance {
             return Ok(Some(lower_bound));
         }
-
-        let upper_value = self.pnl_at(upper_bound)?;
         if upper_value.abs() <= tolerance {
             return Ok(Some(upper_bound));
         }
-
         if lower_value.signum() == upper_value.signum() {
             return Ok(None);
         }
 
-        numeric::refine_bracketed_root(
+        numeric::brent_solve_with_values(
             lower_bound,
             upper_bound,
+            Some((lower_value, upper_value)),
             |spot| self.pnl_at(spot),
             Some(tolerance),
             Some(max_iterations),
@@ -1287,7 +1777,7 @@ impl OptionStrategy {
             if let Ok(spot) = numeric::refine_bracketed_root(
                 lower_bound,
                 upper_bound,
-                |spot| self.greeks_at(spot).map(|greeks| greeks.delta),
+                |spot| self.delta_at(spot),
                 Some(delta_tolerance),
                 Some(40),
             ) {
@@ -1382,13 +1872,17 @@ impl OptionStrategy {
             .unwrap_or((input.current_price * 0.005).clamp(0.1, 5.0))
             .clamp(0.05, input.current_price.max(1.0) * 0.10);
         let delta_tolerance = Self::peak_delta_tolerance(tolerance);
-        let current_delta = self.greeks_at(input.current_price)?.delta;
+        let (current_pnl, current_delta) = self.pnl_and_delta_at(input.current_price)?;
+        ensure_finite("invalid_strategy_payoff_input", "current_pnl", current_pnl)?;
         ensure_finite(
             "invalid_strategy_payoff_input",
             "current_delta",
             current_delta,
         )?;
-        let current_peak = self.pnl_peak_at(input.current_price)?;
+        let current_peak = StrategyPnlPeak {
+            spot: input.current_price,
+            pnl: current_pnl,
+        };
 
         if current_delta.abs() <= delta_tolerance {
             let lower = (input.current_price - base_step).max(input.left_boundary);
@@ -1438,9 +1932,13 @@ impl OptionStrategy {
                 break;
             }
 
-            let next_delta = self.greeks_at(next_spot)?.delta;
+            let (next_pnl, next_delta) = self.pnl_and_delta_at(next_spot)?;
+            ensure_finite("invalid_strategy_payoff_input", "next_pnl", next_pnl)?;
             ensure_finite("invalid_strategy_payoff_input", "next_delta", next_delta)?;
-            let next_peak = self.pnl_peak_at(next_spot)?;
+            let next_peak = StrategyPnlPeak {
+                spot: next_spot,
+                pnl: next_pnl,
+            };
             if next_peak.pnl > best_peak.pnl + tolerance {
                 best_peak = next_peak;
             }
@@ -1511,6 +2009,12 @@ impl OptionStrategy {
     }
 
     pub fn greeks_at(&self, underlying_price: f64) -> OptionResult<Greeks> {
+        if self.valuation_cache_current() && !self.valuation.0.follows_positions {
+            return Err(OptionError::new(
+                "valuation_only_strategy",
+                "prepare_valuation stores no positions; use delta_at for model delta",
+            ));
+        }
         let mut total = self.prepared_greeks_at(underlying_price)?;
 
         let qty = f64::from(self.qty);
@@ -1538,6 +2042,35 @@ impl OptionStrategy {
         Self::prepare(positions, qty, evaluation_time, Some(0.0), dividend_yield)?
             .greeks_at(underlying_price)
     }
+}
+
+fn validate_rate_curve(curve: &[RiskFreeRatePoint]) -> OptionResult<()> {
+    if curve.len() < 2 {
+        return Err(OptionError::new(
+            "invalid_risk_free_rate_curve",
+            "risk-free curve must contain at least two points",
+        ));
+    }
+    let mut previous_years = f64::NEG_INFINITY;
+    for point in curve {
+        if !point.years.is_finite() || point.years <= previous_years {
+            return Err(OptionError::new(
+                "invalid_risk_free_rate_curve",
+                format!(
+                    "curve years must be finite and strictly increasing: {}",
+                    point.years
+                ),
+            ));
+        }
+        if !point.rate.is_finite() || point.rate <= 0.0 || point.rate >= 1.0 {
+            return Err(OptionError::new(
+                "invalid_risk_free_rate_curve",
+                format!("curve rate must be in (0, 1): {}", point.rate),
+            ));
+        }
+        previous_years = point.years;
+    }
+    Ok(())
 }
 
 fn push_unique_root(roots: &mut Vec<f64>, root: f64, tolerance: f64) {

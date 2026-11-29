@@ -1,6 +1,6 @@
 use crate::error::{OptionError, OptionResult};
 use crate::math::round_to_fixture_years;
-use crate::numeric::{bivariate_normal_cdf, normal_cdf, normal_pdf};
+use crate::numeric::{self, normal_cdf, normal_pdf};
 use crate::types::OptionRight;
 use serde::{Deserialize, Serialize};
 
@@ -313,40 +313,398 @@ fn bs1993_call_price(
         + strike * bs1993_phi(spot, years, 0.0, strike, i, rate, carry, volatility)
 }
 
-fn bs2002_psi(
-    spot: f64,
-    years: f64,
-    gamma: f64,
-    h: f64,
-    i2: f64,
-    i1: f64,
-    t1: f64,
-    rate: f64,
-    carry: f64,
-    volatility: f64,
-) -> f64 {
-    let sigma_sq = volatility * volatility;
-    let vol_sqrt_t1 = volatility * t1.sqrt();
-    let vol_sqrt_years = volatility * years.sqrt();
-    let drift_t1 = (carry + (gamma - 0.5) * sigma_sq) * t1;
-    let drift_years = (carry + (gamma - 0.5) * sigma_sq) * years;
-    let d1 = ((spot / i1).ln() + drift_t1) / vol_sqrt_t1;
-    let d2 = ((i2 * i2 / (spot * i1)).ln() + drift_t1) / vol_sqrt_t1;
-    let d3 = ((spot / i1).ln() - drift_t1) / vol_sqrt_t1;
-    let d4 = ((i2 * i2 / (spot * i1)).ln() - drift_t1) / vol_sqrt_t1;
-    let e1 = ((spot / h).ln() + drift_years) / vol_sqrt_years;
-    let e2 = ((i2 * i2 / (spot * h)).ln() + drift_years) / vol_sqrt_years;
-    let e3 = ((i1 * i1 / (spot * h)).ln() + drift_years) / vol_sqrt_years;
-    // Bjerksund-Stensland 2002 Eq. (16): log(S * I1^2 / (I2^2 * H)).
-    let e4 = ((spot * i1 * i1 / (i2 * i2 * h)).ln() + drift_years) / vol_sqrt_years;
-    let tau = (t1 / years).sqrt();
-    let lambda = -rate + gamma * carry + 0.5 * gamma * (gamma - 1.0) * sigma_sq;
-    let kappa = 2.0 * carry / sigma_sq + (2.0 * gamma - 1.0);
+#[derive(Clone, Debug)]
+struct PreparedBs2002Gamma {
+    drift_t1_norm: f64,
+    drift_years_norm: f64,
+    exp_lambda_t1: f64,
+    exp_lambda_years: f64,
+    kappa: f64,
+    i1_over_i2_pow_kappa: f64,
+}
 
-    (lambda * years).exp() * spot.powf(gamma) * (bivariate_normal_cdf(-d1, -e1, tau)
-        - (i2 / spot).powf(kappa) * bivariate_normal_cdf(-d2, -e2, tau)
-        - (i1 / spot).powf(kappa) * bivariate_normal_cdf(-d3, -e3, -tau)
-        + (i1 / i2).powf(kappa) * bivariate_normal_cdf(-d4, -e4, -tau))
+impl PreparedBs2002Gamma {
+    fn prepare(
+        gamma: f64,
+        t1: f64,
+        years: f64,
+        rate: f64,
+        carry: f64,
+        sigma_sq: f64,
+        inv_vol_sqrt_t1: f64,
+        inv_vol_sqrt_years: f64,
+        i1_over_i2: f64,
+    ) -> Self {
+        let drift_rate = carry + (gamma - 0.5) * sigma_sq;
+        let lambda = -rate + gamma * carry + 0.5 * gamma * (gamma - 1.0) * sigma_sq;
+        let kappa = 2.0 * carry / sigma_sq + (2.0 * gamma - 1.0);
+        Self {
+            drift_t1_norm: drift_rate * t1 * inv_vol_sqrt_t1,
+            drift_years_norm: drift_rate * years * inv_vol_sqrt_years,
+            exp_lambda_t1: (lambda * t1).exp(),
+            exp_lambda_years: (lambda * years).exp(),
+            kappa,
+            i1_over_i2_pow_kappa: i1_over_i2.powf(kappa),
+        }
+    }
+}
+
+struct Bs2002SpotTerms {
+    z_s_i2_t1: f64,
+    z_s_i1_t1: f64,
+    z_i2sq_si1_t1: f64,
+    z_e1_i1: f64,
+    z_e2_i1: f64,
+    z_e1_k: f64,
+    z_e2_k: f64,
+    z_e3_k: f64,
+    z_e4_k: f64,
+    pos_quad: &'static numeric::BivariateQuadrature,
+    neg_quad: &'static numeric::BivariateQuadrature,
+}
+
+#[derive(Clone, Debug)]
+struct PreparedBs2002Call {
+    strike: f64,
+    beta: f64,
+    i1: f64,
+    i2: f64,
+    alpha1: f64,
+    alpha2: f64,
+    sigma_sqrt_t: f64,
+    inv_vol_sqrt_t1: f64,
+    inv_vol_sqrt_years: f64,
+    drift_eu_norm: f64,
+    discount_dividend: f64,
+    discount_rate: f64,
+    ln_strike: f64,
+    ln_i1: f64,
+    ln_i2: f64,
+    ln_i2_sq_over_i1: f64,
+    ln_i2_sq_over_strike: f64,
+    ln_i1_sq_over_strike: f64,
+    ln_i1_sq_over_i2_sq_strike: f64,
+    gamma_beta: PreparedBs2002Gamma,
+    gamma_one: PreparedBs2002Gamma,
+    gamma_zero: PreparedBs2002Gamma,
+}
+
+impl PreparedBs2002Call {
+    fn prepare(strike: f64, years: f64, rate: f64, carry: f64, volatility: f64) -> Option<Self> {
+        if carry >= rate || volatility <= 0.0 || years <= 0.0 {
+            return None;
+        }
+        let sigma_sq = volatility * volatility;
+        let beta = (0.5 - carry / sigma_sq)
+            + ((carry / sigma_sq - 0.5) * (carry / sigma_sq - 0.5) + 2.0 * rate / sigma_sq).sqrt();
+        if beta <= 1.0 {
+            return None;
+        }
+        let b_infinity = beta / (beta - 1.0) * strike;
+        let b0 = strike.max(rate / (rate - carry) * strike);
+        let gap = b_infinity - b0;
+        if !gap.is_finite() || gap.abs() < 1e-12 || b0 <= 0.0 {
+            return None;
+        }
+
+        let t1 = 0.5 * (5.0_f64.sqrt() - 1.0) * years;
+        // Eq. (5): the intermediate flat boundary uses time-to-go (T - t1), not t1.
+        let tau1 = years - t1;
+        let sqrt_years = years.sqrt();
+        let ht1 = -(carry * tau1 + 2.0 * volatility * tau1.sqrt()) * strike * strike / (gap * b0);
+        let ht2 = -(carry * years + 2.0 * volatility * sqrt_years) * strike * strike / (gap * b0);
+        let i1 = b0 + gap * (1.0 - ht1.exp());
+        let i2 = b0 + gap * (1.0 - ht2.exp());
+        if !i1.is_finite() || !i2.is_finite() || i1 <= 0.0 || i2 <= 0.0 {
+            return None;
+        }
+        let alpha1 = (i1 - strike) * i1.powf(-beta);
+        let alpha2 = (i2 - strike) * i2.powf(-beta);
+        let sigma_sqrt_t = volatility * sqrt_years;
+        let vol_sqrt_t1 = volatility * t1.sqrt();
+        if sigma_sqrt_t <= 0.0 || vol_sqrt_t1 <= 0.0 {
+            return None;
+        }
+        let inv_vol_sqrt_years = 1.0 / sigma_sqrt_t;
+        let inv_vol_sqrt_t1 = 1.0 / vol_sqrt_t1;
+        let i1_over_i2 = i1 / i2;
+        let ln_strike = strike.ln();
+        let ln_i1 = i1.ln();
+        let ln_i2 = i2.ln();
+        Some(Self {
+            strike,
+            beta,
+            i1,
+            i2,
+            alpha1,
+            alpha2,
+            sigma_sqrt_t,
+            inv_vol_sqrt_t1,
+            inv_vol_sqrt_years,
+            drift_eu_norm: (carry + 0.5 * sigma_sq) * years * inv_vol_sqrt_years,
+            discount_dividend: ((carry - rate) * years).exp(),
+            discount_rate: discount(rate, years),
+            ln_strike,
+            ln_i1,
+            ln_i2,
+            ln_i2_sq_over_i1: (i2 * i2 / i1).ln(),
+            ln_i2_sq_over_strike: (i2 * i2 / strike).ln(),
+            ln_i1_sq_over_strike: (i1 * i1 / strike).ln(),
+            ln_i1_sq_over_i2_sq_strike: (i1 * i1 / (i2 * i2 * strike)).ln(),
+            gamma_beta: PreparedBs2002Gamma::prepare(
+                beta,
+                t1,
+                years,
+                rate,
+                carry,
+                sigma_sq,
+                inv_vol_sqrt_t1,
+                inv_vol_sqrt_years,
+                i1_over_i2,
+            ),
+            gamma_one: PreparedBs2002Gamma::prepare(
+                1.0,
+                t1,
+                years,
+                rate,
+                carry,
+                sigma_sq,
+                inv_vol_sqrt_t1,
+                inv_vol_sqrt_years,
+                i1_over_i2,
+            ),
+            gamma_zero: PreparedBs2002Gamma::prepare(
+                0.0,
+                t1,
+                years,
+                rate,
+                carry,
+                sigma_sq,
+                inv_vol_sqrt_t1,
+                inv_vol_sqrt_years,
+                i1_over_i2,
+            ),
+        })
+    }
+
+    fn eval_psi_unit(
+        gamma: &PreparedBs2002Gamma,
+        neg_d: [f64; 4],
+        cdf_neg_d: [f64; 4],
+        r2_pow: f64,
+        r1_pow: f64,
+        z_e: [f64; 4],
+        known_cdf_neg_e1: Option<f64>,
+        pos_quad: &numeric::BivariateQuadrature,
+        neg_quad: &numeric::BivariateQuadrature,
+    ) -> f64 {
+        let t1 = if neg_d[0] <= -8.0 {
+            0.0
+        } else {
+            numeric::bivariate_normal_cdf_prepared(
+                neg_d[0],
+                -z_e[0] - gamma.drift_years_norm,
+                cdf_neg_d[0],
+                known_cdf_neg_e1,
+                pos_quad,
+            )
+        };
+        let t2 = if neg_d[1] <= -8.0 {
+            0.0
+        } else {
+            r2_pow
+                * numeric::bivariate_normal_cdf_prepared(
+                    neg_d[1],
+                    -z_e[1] - gamma.drift_years_norm,
+                    cdf_neg_d[1],
+                    None,
+                    pos_quad,
+                )
+        };
+        let t3 = if neg_d[2] <= -8.0 {
+            0.0
+        } else {
+            r1_pow
+                * numeric::bivariate_normal_cdf_prepared(
+                    neg_d[2],
+                    -z_e[2] - gamma.drift_years_norm,
+                    cdf_neg_d[2],
+                    None,
+                    neg_quad,
+                )
+        };
+        let t4 = if neg_d[3] <= -8.0 {
+            0.0
+        } else {
+            gamma.i1_over_i2_pow_kappa
+                * numeric::bivariate_normal_cdf_prepared(
+                    neg_d[3],
+                    -z_e[3] - gamma.drift_years_norm,
+                    cdf_neg_d[3],
+                    None,
+                    neg_quad,
+                )
+        };
+        gamma.exp_lambda_years * (t1 - t2 - t3 + t4)
+    }
+
+    fn eval_full_gamma_unit(
+        gamma: &PreparedBs2002Gamma,
+        terms: &Bs2002SpotTerms,
+        r2_pow: f64,
+        r1_pow: f64,
+        known_cdf_neg_e1_k: Option<f64>,
+    ) -> f64 {
+        let neg_d = [
+            -terms.z_s_i1_t1 - gamma.drift_t1_norm,
+            -terms.z_i2sq_si1_t1 - gamma.drift_t1_norm,
+            -terms.z_s_i1_t1 + gamma.drift_t1_norm,
+            -terms.z_i2sq_si1_t1 + gamma.drift_t1_norm,
+        ];
+        let cdf_neg_d = [
+            normal_cdf(neg_d[0]),
+            normal_cdf(neg_d[1]),
+            if neg_d[2] > -8.0 {
+                normal_cdf(neg_d[2])
+            } else {
+                0.0
+            },
+            if neg_d[3] > -8.0 {
+                normal_cdf(neg_d[3])
+            } else {
+                0.0
+            },
+        ];
+        let phi_i2 = gamma.exp_lambda_t1
+            * (normal_cdf(-terms.z_s_i2_t1 - gamma.drift_t1_norm)
+                - r2_pow * normal_cdf(terms.z_s_i2_t1 - gamma.drift_t1_norm));
+        let phi_i1 = gamma.exp_lambda_t1 * (cdf_neg_d[0] - r2_pow * cdf_neg_d[1]);
+        let psi_i1 = Self::eval_psi_unit(
+            gamma,
+            neg_d,
+            cdf_neg_d,
+            r2_pow,
+            r1_pow,
+            [terms.z_e1_i1, terms.z_e2_i1, -terms.z_e1_i1, -terms.z_e2_i1],
+            None,
+            terms.pos_quad,
+            terms.neg_quad,
+        );
+        let psi_k = Self::eval_psi_unit(
+            gamma,
+            neg_d,
+            cdf_neg_d,
+            r2_pow,
+            r1_pow,
+            [terms.z_e1_k, terms.z_e2_k, terms.z_e3_k, terms.z_e4_k],
+            known_cdf_neg_e1_k,
+            terms.pos_quad,
+            terms.neg_quad,
+        );
+        phi_i2 - phi_i1 + psi_i1 - psi_k
+    }
+
+    fn price(&self, spot: f64) -> f64 {
+        let ln_spot = spot.ln();
+        let z_e1_k = (ln_spot - self.ln_strike) * self.inv_vol_sqrt_years;
+        let d1_eu = z_e1_k + self.drift_eu_norm;
+        let d2_eu = d1_eu - self.sigma_sqrt_t;
+        let cdf_d1_eu = normal_cdf(d1_eu);
+        let cdf_d2_eu = normal_cdf(d2_eu);
+        let european = spot * self.discount_dividend * cdf_d1_eu
+            - self.strike * self.discount_rate * cdf_d2_eu;
+        if spot >= self.i2 {
+            return (spot - self.strike).max(european);
+        }
+
+        let ln_s_i1 = ln_spot - self.ln_i1;
+        let ln_i2sq_si1 = self.ln_i2_sq_over_i1 - ln_spot;
+        let terms = Bs2002SpotTerms {
+            z_s_i2_t1: (ln_spot - self.ln_i2) * self.inv_vol_sqrt_t1,
+            z_s_i1_t1: ln_s_i1 * self.inv_vol_sqrt_t1,
+            z_i2sq_si1_t1: ln_i2sq_si1 * self.inv_vol_sqrt_t1,
+            z_e1_i1: ln_s_i1 * self.inv_vol_sqrt_years,
+            z_e2_i1: ln_i2sq_si1 * self.inv_vol_sqrt_years,
+            z_e1_k,
+            z_e2_k: (self.ln_i2_sq_over_strike - ln_spot) * self.inv_vol_sqrt_years,
+            z_e3_k: (self.ln_i1_sq_over_strike - ln_spot) * self.inv_vol_sqrt_years,
+            z_e4_k: (ln_spot + self.ln_i1_sq_over_i2_sq_strike) * self.inv_vol_sqrt_years,
+            pos_quad: numeric::bjs_quadrature(true),
+            neg_quad: numeric::bjs_quadrature(false),
+        };
+
+        let r2 = self.i2 / spot;
+        let r1 = self.i1 / spot;
+        let r2_k0 = r2.powf(self.gamma_zero.kappa);
+        let r2_k1 = r2_k0 * r2 * r2;
+        let r2_kb = r2.powf(self.gamma_beta.kappa);
+        let r1_k0 = r1.powf(self.gamma_zero.kappa);
+        let r1_k1 = r1_k0 * r1 * r1;
+
+        let g_beta = &self.gamma_beta;
+        let neg_d_b = [
+            -terms.z_s_i1_t1 - g_beta.drift_t1_norm,
+            -terms.z_i2sq_si1_t1 - g_beta.drift_t1_norm,
+            -terms.z_s_i1_t1 + g_beta.drift_t1_norm,
+            -terms.z_i2sq_si1_t1 + g_beta.drift_t1_norm,
+        ];
+        let cdf_neg_d_b = [
+            normal_cdf(neg_d_b[0]),
+            normal_cdf(neg_d_b[1]),
+            if neg_d_b[2] > -8.0 {
+                normal_cdf(neg_d_b[2])
+            } else {
+                0.0
+            },
+            if neg_d_b[3] > -8.0 {
+                normal_cdf(neg_d_b[3])
+            } else {
+                0.0
+            },
+        ];
+        let r1_kb = if neg_d_b[2] > -8.0 {
+            r1.powf(g_beta.kappa)
+        } else {
+            0.0
+        };
+        let phi_b_i2 = g_beta.exp_lambda_t1
+            * (normal_cdf(-terms.z_s_i2_t1 - g_beta.drift_t1_norm)
+                - r2_kb * normal_cdf(terms.z_s_i2_t1 - g_beta.drift_t1_norm));
+        let phi_b_i1 = g_beta.exp_lambda_t1 * (cdf_neg_d_b[0] - r2_kb * cdf_neg_d_b[1]);
+        let psi_b_i1 = Self::eval_psi_unit(
+            g_beta,
+            neg_d_b,
+            cdf_neg_d_b,
+            r2_kb,
+            r1_kb,
+            [terms.z_e1_i1, terms.z_e2_i1, -terms.z_e1_i1, -terms.z_e2_i1],
+            None,
+            terms.pos_quad,
+            terms.neg_quad,
+        );
+        let beta_part = spot.powf(self.beta)
+            * (self.alpha2 - self.alpha2 * phi_b_i2 + self.alpha1 * (phi_b_i1 - psi_b_i1));
+
+        let one_part = spot
+            * Self::eval_full_gamma_unit(
+                &self.gamma_one,
+                &terms,
+                r2_k1,
+                r1_k1,
+                Some(1.0 - cdf_d1_eu),
+            );
+        let zero_part = -self.strike
+            * Self::eval_full_gamma_unit(
+                &self.gamma_zero,
+                &terms,
+                r2_k0,
+                r1_k0,
+                Some(1.0 - cdf_d2_eu),
+            );
+
+        let value = beta_part + one_part + zero_part;
+        value.max(european).max(spot - self.strike)
+    }
 }
 
 fn bs2002_call_price(
@@ -357,62 +715,176 @@ fn bs2002_call_price(
     carry: f64,
     volatility: f64,
 ) -> f64 {
-    let european = gbs_price(
-        &OptionRight::Call,
-        spot,
-        strike,
-        years,
-        rate,
-        carry,
-        volatility,
-    );
-    if carry >= rate {
-        return european;
+    let Some(prepared) = PreparedBs2002Call::prepare(strike, years, rate, carry, volatility) else {
+        return gbs_price(
+            &OptionRight::Call,
+            spot,
+            strike,
+            years,
+            rate,
+            carry,
+            volatility,
+        );
+    };
+    prepared.price(spot)
+}
+
+#[derive(Clone, Debug)]
+struct PreparedEuropeanCall {
+    strike: f64,
+    ln_strike: f64,
+    sigma_sqrt_t: f64,
+    inv_sigma_sqrt_t: f64,
+    drift_norm: f64,
+    discount_dividend: f64,
+    discount_rate: f64,
+}
+
+impl PreparedEuropeanCall {
+    fn prepare(strike: f64, years: f64, rate: f64, carry: f64, volatility: f64) -> Self {
+        let sigma_sq = volatility * volatility;
+        let sigma_sqrt_t = volatility * years.sqrt();
+        let inv_sigma_sqrt_t = 1.0 / sigma_sqrt_t;
+        Self {
+            strike,
+            ln_strike: strike.ln(),
+            sigma_sqrt_t,
+            inv_sigma_sqrt_t,
+            drift_norm: (carry + 0.5 * sigma_sq) * years * inv_sigma_sqrt_t,
+            discount_dividend: ((carry - rate) * years).exp(),
+            discount_rate: discount(rate, years),
+        }
     }
 
-    let sigma_sq = volatility * volatility;
-    let beta = (0.5 - carry / sigma_sq)
-        + ((carry / sigma_sq - 0.5) * (carry / sigma_sq - 0.5) + 2.0 * rate / sigma_sq).sqrt();
-    if beta <= 1.0 {
-        return european;
+    fn price(&self, spot: f64) -> f64 {
+        let d1 = (spot.ln() - self.ln_strike) * self.inv_sigma_sqrt_t + self.drift_norm;
+        let d2 = d1 - self.sigma_sqrt_t;
+        spot * self.discount_dividend * normal_cdf(d1)
+            - self.strike * self.discount_rate * normal_cdf(d2)
     }
-    let b_infinity = beta / (beta - 1.0) * strike;
-    let b0 = strike.max(rate / (rate - carry) * strike);
-    let gap = b_infinity - b0;
-    if !gap.is_finite() || gap.abs() < 1e-12 || b0 <= 0.0 {
-        return european;
+}
+
+/// Spot-independent default-model inputs. Puts keep the live transform because
+/// the transformed strike is the varying spot.
+#[derive(Clone, Debug)]
+pub(crate) struct PreparedDefaultModel {
+    right: OptionRight,
+    strike: f64,
+    years: f64,
+    rate: f64,
+    dividend_yield: f64,
+    volatility: f64,
+    call: Option<PreparedBs2002Call>,
+    european: Option<PreparedEuropeanCall>,
+}
+
+impl PreparedDefaultModel {
+    pub(crate) fn prepare(
+        strike: f64,
+        years: f64,
+        rate: f64,
+        dividend_yield: f64,
+        volatility: f64,
+        right: OptionRight,
+    ) -> OptionResult<Self> {
+        if years <= 0.0 {
+            return Ok(Self {
+                right,
+                strike,
+                years,
+                rate,
+                dividend_yield,
+                volatility,
+                call: None,
+                european: None,
+            });
+        }
+        let carry = carry(rate, dividend_yield);
+        let call = match right {
+            OptionRight::Call => PreparedBs2002Call::prepare(strike, years, rate, carry, volatility),
+            OptionRight::Put => None,
+        };
+        let european = if call.is_none()
+            && matches!(right, OptionRight::Call)
+            && volatility > 0.0
+        {
+            Some(PreparedEuropeanCall::prepare(
+                strike, years, rate, carry, volatility,
+            ))
+        } else {
+            None
+        };
+        Ok(Self {
+            right,
+            strike,
+            years,
+            rate,
+            dividend_yield,
+            volatility,
+            call,
+            european,
+        })
     }
 
-    let t1 = 0.5 * (5.0_f64.sqrt() - 1.0) * years;
-    // Eq. (5): the intermediate flat boundary uses time-to-go (T - t1), not t1.
-    let tau1 = years - t1;
-    let ht1 = -(carry * tau1 + 2.0 * volatility * tau1.sqrt()) * strike * strike / (gap * b0);
-    let ht2 = -(carry * years + 2.0 * volatility * years.sqrt()) * strike * strike / (gap * b0);
-    let i1 = b0 + gap * (1.0 - ht1.exp());
-    let i2 = b0 + gap * (1.0 - ht2.exp());
-    if !i1.is_finite() || !i2.is_finite() || i1 <= 0.0 || i2 <= 0.0 {
-        return european;
-    }
-    if spot >= i2 {
-        return (spot - strike).max(european);
+    pub(crate) fn price(&self, spot: f64) -> OptionResult<f64> {
+        if !spot.is_finite() || spot < 0.0 {
+            return Err(OptionError::new(
+                "invalid_math_input",
+                format!("spot must be finite and non-negative: {spot}"),
+            ));
+        }
+        if spot == 0.0 {
+            return Ok(match self.right {
+                OptionRight::Call => 0.0,
+                OptionRight::Put => self.strike,
+            });
+        }
+        if self.years <= 0.0 {
+            return crate::pricing::intrinsic_value(spot, self.strike, self.right.as_str());
+        }
+        if let Some(call) = &self.call {
+            return Ok(call.price(spot));
+        }
+        if let Some(european) = &self.european {
+            return Ok(european.price(spot));
+        }
+        bjerksund_stensland_2002_price(
+            spot,
+            self.strike,
+            self.years,
+            self.rate,
+            self.dividend_yield,
+            self.volatility,
+            self.right.as_str(),
+        )
     }
 
-    let alpha1 = (i1 - strike) * i1.powf(-beta);
-    let alpha2 = (i2 - strike) * i2.powf(-beta);
-    let value = alpha2 * spot.powf(beta)
-        - alpha2 * bs1993_phi(spot, t1, beta, i2, i2, rate, carry, volatility)
-        + bs1993_phi(spot, t1, 1.0, i2, i2, rate, carry, volatility)
-        - bs1993_phi(spot, t1, 1.0, i1, i2, rate, carry, volatility)
-        - strike * bs1993_phi(spot, t1, 0.0, i2, i2, rate, carry, volatility)
-        + strike * bs1993_phi(spot, t1, 0.0, i1, i2, rate, carry, volatility)
-        + alpha1 * bs1993_phi(spot, t1, beta, i1, i2, rate, carry, volatility)
-        - alpha1 * bs2002_psi(spot, years, beta, i1, i2, i1, t1, rate, carry, volatility)
-        + bs2002_psi(spot, years, 1.0, i1, i2, i1, t1, rate, carry, volatility)
-        - bs2002_psi(spot, years, 1.0, strike, i2, i1, t1, rate, carry, volatility)
-        - strike * bs2002_psi(spot, years, 0.0, i1, i2, i1, t1, rate, carry, volatility)
-        + strike * bs2002_psi(spot, years, 0.0, strike, i2, i1, t1, rate, carry, volatility);
-    // The flat-boundary value can undershoot intrinsic after the put-call transform.
-    value.max(european).max(spot - strike)
+    pub(crate) fn delta(&self, spot: f64) -> OptionResult<f64> {
+        if self.years <= 0.0 {
+            let delta = match self.right {
+                OptionRight::Call if spot >= self.strike => 1.0,
+                OptionRight::Call => 0.0,
+                OptionRight::Put if spot < self.strike => -1.0,
+                OptionRight::Put => 0.0,
+            };
+            return Ok(delta);
+        }
+        let spot_step = 0.01;
+        let up = self.price(spot + spot_step)?;
+        let down = self.price(spot - spot_step)?;
+        Ok((up - down) / (2.0 * spot_step))
+    }
+
+    pub(crate) fn price_and_delta(&self, spot: f64) -> OptionResult<(f64, f64)> {
+        if self.years <= 0.0 {
+            return Ok((self.price(spot)?, self.delta(spot)?));
+        }
+        let spot_step = 0.01;
+        let up = self.price(spot + spot_step)?;
+        let down = self.price(spot - spot_step)?;
+        let mid = self.price(spot)?;
+        Ok((mid, (up - down) / (2.0 * spot_step)))
+    }
 }
 
 fn ju_quadratic_price_inner(
@@ -1073,4 +1545,128 @@ pub fn discrete_dividend_price(
     }
 
     Ok(interpolate_linear(&x_grid, &values, state_spot))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bs2002_psi_reference(
+        spot: f64,
+        years: f64,
+        gamma: f64,
+        h: f64,
+        i2: f64,
+        i1: f64,
+        t1: f64,
+        rate: f64,
+        carry: f64,
+        volatility: f64,
+    ) -> f64 {
+        let sigma_sq = volatility * volatility;
+        let vol_sqrt_t1 = volatility * t1.sqrt();
+        let vol_sqrt_years = volatility * years.sqrt();
+        let drift_t1 = (carry + (gamma - 0.5) * sigma_sq) * t1;
+        let drift_years = (carry + (gamma - 0.5) * sigma_sq) * years;
+        let d1 = ((spot / i1).ln() + drift_t1) / vol_sqrt_t1;
+        let d2 = ((i2 * i2 / (spot * i1)).ln() + drift_t1) / vol_sqrt_t1;
+        let d3 = ((spot / i1).ln() - drift_t1) / vol_sqrt_t1;
+        let d4 = ((i2 * i2 / (spot * i1)).ln() - drift_t1) / vol_sqrt_t1;
+        let e1 = ((spot / h).ln() + drift_years) / vol_sqrt_years;
+        let e2 = ((i2 * i2 / (spot * h)).ln() + drift_years) / vol_sqrt_years;
+        let e3 = ((i1 * i1 / (spot * h)).ln() + drift_years) / vol_sqrt_years;
+        let e4 = ((spot * i1 * i1 / (i2 * i2 * h)).ln() + drift_years) / vol_sqrt_years;
+        let tau = (t1 / years).sqrt();
+        let lambda = -rate + gamma * carry + 0.5 * gamma * (gamma - 1.0) * sigma_sq;
+        let kappa = 2.0 * carry / sigma_sq + (2.0 * gamma - 1.0);
+
+        (lambda * years).exp()
+            * spot.powf(gamma)
+            * (numeric::bivariate_normal_cdf(-d1, -e1, tau)
+                - (i2 / spot).powf(kappa) * numeric::bivariate_normal_cdf(-d2, -e2, tau)
+                - (i1 / spot).powf(kappa) * numeric::bivariate_normal_cdf(-d3, -e3, -tau)
+                + (i1 / i2).powf(kappa) * numeric::bivariate_normal_cdf(-d4, -e4, -tau))
+    }
+
+    fn bs2002_call_reference(
+        spot: f64,
+        strike: f64,
+        years: f64,
+        rate: f64,
+        carry: f64,
+        volatility: f64,
+    ) -> f64 {
+        let european = gbs_price(
+            &OptionRight::Call,
+            spot,
+            strike,
+            years,
+            rate,
+            carry,
+            volatility,
+        );
+        if carry >= rate {
+            return european;
+        }
+        let sigma_sq = volatility * volatility;
+        let beta = (0.5 - carry / sigma_sq)
+            + ((carry / sigma_sq - 0.5) * (carry / sigma_sq - 0.5) + 2.0 * rate / sigma_sq).sqrt();
+        if beta <= 1.0 {
+            return european;
+        }
+        let b_infinity = beta / (beta - 1.0) * strike;
+        let b0 = strike.max(rate / (rate - carry) * strike);
+        let gap = b_infinity - b0;
+        let t1 = 0.5 * (5.0_f64.sqrt() - 1.0) * years;
+        let tau1 = years - t1;
+        let ht1 = -(carry * tau1 + 2.0 * volatility * tau1.sqrt()) * strike * strike / (gap * b0);
+        let ht2 = -(carry * years + 2.0 * volatility * years.sqrt()) * strike * strike / (gap * b0);
+        let i1 = b0 + gap * (1.0 - ht1.exp());
+        let i2 = b0 + gap * (1.0 - ht2.exp());
+        let alpha1 = (i1 - strike) * i1.powf(-beta);
+        let alpha2 = (i2 - strike) * i2.powf(-beta);
+        if spot >= i2 {
+            return (spot - strike).max(european);
+        }
+        let value = alpha2 * spot.powf(beta)
+            - alpha2 * bs1993_phi(spot, t1, beta, i2, i2, rate, carry, volatility)
+            + bs1993_phi(spot, t1, 1.0, i2, i2, rate, carry, volatility)
+            - bs1993_phi(spot, t1, 1.0, i1, i2, rate, carry, volatility)
+            - strike * bs1993_phi(spot, t1, 0.0, i2, i2, rate, carry, volatility)
+            + strike * bs1993_phi(spot, t1, 0.0, i1, i2, rate, carry, volatility)
+            + alpha1 * bs1993_phi(spot, t1, beta, i1, i2, rate, carry, volatility)
+            - alpha1 * bs2002_psi_reference(spot, years, beta, i1, i2, i1, t1, rate, carry, volatility)
+            + bs2002_psi_reference(spot, years, 1.0, i1, i2, i1, t1, rate, carry, volatility)
+            - bs2002_psi_reference(spot, years, 1.0, strike, i2, i1, t1, rate, carry, volatility)
+            - strike * bs2002_psi_reference(spot, years, 0.0, i1, i2, i1, t1, rate, carry, volatility)
+            + strike
+                * bs2002_psi_reference(spot, years, 0.0, strike, i2, i1, t1, rate, carry, volatility);
+        value.max(european).max(spot - strike)
+    }
+
+    #[test]
+    fn prepared_bs2002_call_matches_reference_across_dividend_grid() {
+        let cases = [
+            (100.0, 0.15, 0.045, 0.015, 0.18),
+            (100.0, 0.75, 0.05, 0.03, 0.25),
+            (550.0, 1.5, 0.042, 0.013, 0.22),
+            (180.0, 0.05, 0.04, 0.06, 0.35),
+        ];
+        for (strike, years, rate, dividend, vol) in cases {
+            let carry = rate - dividend;
+            let prepared = PreparedBs2002Call::prepare(strike, years, rate, carry, vol)
+                .expect("prepared bjs2002 call");
+            for mult in [0.5, 0.8, 0.95, 1.0, 1.05, 1.2, 1.6, 2.5] {
+                let spot = strike * mult;
+                let actual = prepared.price(spot);
+                let expected = bs2002_call_reference(spot, strike, years, rate, carry, vol);
+                let tolerance = spot.max(strike) * 1e-13;
+                assert!(
+                    (actual - expected).abs() <= tolerance,
+                    "strike={strike} spot={spot} years={years} div={dividend}: actual={actual} expected={expected} diff={}",
+                    (actual - expected).abs()
+                );
+            }
+        }
+    }
 }

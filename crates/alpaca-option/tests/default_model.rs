@@ -2,7 +2,11 @@ use alpaca_option::math::american::{bjerksund_stensland_2002_price, tree_price};
 use alpaca_option::numeric::bivariate_normal_cdf;
 use alpaca_option::pricing::{greeks_default, price_black_scholes, price_default};
 use alpaca_option::probability::expiry_probability_in_range_with_rate;
-use alpaca_option::{BlackScholesInput, OptionRight};
+use alpaca_option::{
+    BlackScholesInput, Greeks, OptionContract, OptionPosition, OptionQuote, OptionRight,
+    OptionSnapshot, OptionStrategy, RiskFreeRatePoint, ValuationLeg,
+};
+use rust_decimal::Decimal;
 
 fn sample(option_right: OptionRight, dividend_yield: f64) -> BlackScholesInput {
     BlackScholesInput {
@@ -132,6 +136,108 @@ fn bjs2002_itm_put_stays_below_crr_and_above_intrinsic() {
     assert!(bjs <= crr + 1e-4, "bjs {bjs} crr {crr}");
     assert!((bjs - crr).abs() < 0.05, "bjs {bjs} crr {crr}");
     assert!((bjs - 11.582_657).abs() < 1e-5, "bjs {bjs} crr {crr}");
+}
+
+#[test]
+fn cached_delta_matches_full_greeks_and_prepare_valuation() {
+    let expiration = "2026-12-18";
+    let occ = alpaca_option::contract::build_occ_symbol("SPY", expiration, 100.0, "call").unwrap();
+    let snapshot = OptionSnapshot {
+        as_of: "2026-05-06 10:00:00".to_string(),
+        contract: OptionContract {
+            underlying_symbol: "SPY".to_string(),
+            expiration_date: expiration.to_string(),
+            strike: 100.0,
+            option_right: OptionRight::Call,
+            occ_symbol: occ,
+        },
+        quote: OptionQuote {
+            bid: Some(8.0),
+            ask: Some(8.2),
+            mark: None,
+            last: None,
+        },
+        greeks: Some(Greeks {
+            delta: 0.6,
+            gamma: 0.01,
+            theta: -0.04,
+            vega: 0.2,
+            rho: 0.01,
+        }),
+        implied_volatility: Some(0.22),
+        underlying_price: Some(105.0),
+        daily_volume: None,
+    };
+    let position = OptionPosition::from_snapshot(&snapshot, 1, Decimal::new(810, 2), "longcall");
+    let mut prepared = OptionStrategy::prepare(
+        &[position.clone()],
+        1,
+        "2026-05-06 10:00:00",
+        Some(810.0),
+        Some(0.012),
+    )
+    .expect("prepare");
+    let greeks = prepared.greeks_at(105.0).expect("greeks");
+    let delta = prepared.delta_at(105.0).expect("delta");
+    assert!((greeks.delta - delta).abs() <= 1e-9, "{greeks:?} vs {delta}");
+    let (pnl, paired_delta) = prepared.pnl_and_delta_at(105.0).expect("pair");
+    assert!((paired_delta - delta).abs() <= 1e-9);
+    assert!((pnl - prepared.pnl_at(105.0).expect("pnl")).abs() <= 1e-6);
+
+    let years = alpaca_time::expiration::years(expiration, Some("2026-05-06 10:00:00"), None);
+    let mut valued = OptionStrategy::prepare_valuation(
+        &[ValuationLeg {
+            qty: 1.0,
+            strike: 100.0,
+            years,
+            volatility: 0.22,
+            option_right: OptionRight::Call,
+        }],
+        1,
+        810.0,
+        0.012,
+        alpaca_option::rate::active_curve(),
+    )
+    .expect("valuation");
+    assert!((valued.delta_at(105.0).expect("valued delta") - delta).abs() <= 1e-8);
+    assert!((valued.pnl_at(105.0).expect("valued pnl") - pnl).abs() <= 1e-6);
+    assert!(valued.greeks_at(105.0).is_err());
+    let shifted = vec![
+        RiskFreeRatePoint { years: 0.0, rate: 0.02 },
+        RiskFreeRatePoint { years: 30.0, rate: 0.08 },
+    ];
+    valued.use_rate_curve(&shifted).expect("curve");
+    let shifted_pnl = valued.pnl_at(105.0).expect("shifted pnl");
+    assert!((shifted_pnl - pnl).abs() > 1e-4, "curve change did not move pnl");
+    assert!(valued.delta_at(105.0).expect("shifted delta").is_finite());
+    prepared.use_rate_curve(&shifted).expect("prepared curve");
+    assert!(
+        (prepared.pnl_at(105.0).expect("prepared shifted") - shifted_pnl).abs() <= 1e-6
+    );
+    let empty = OptionStrategy::default();
+    let mut untouched = empty.clone();
+    untouched.use_rate_curve(&shifted).expect("empty curve");
+    assert_eq!(untouched.pnl_at(105.0).expect("empty pnl"), empty.pnl_at(105.0).expect("base"));
+    let mut unprepared_with_raw_position = OptionStrategy::default();
+    unprepared_with_raw_position.positions.push(position);
+    unprepared_with_raw_position
+        .use_rate_curve(&shifted)
+        .expect("unprepared curve");
+    assert!(OptionStrategy::prepare_valuation(
+        &[ValuationLeg {
+            qty: 1.0,
+            strike: 100.0,
+            years: f64::NAN,
+            volatility: 0.22,
+            option_right: OptionRight::Call,
+        }],
+        1,
+        810.0,
+        0.012,
+        alpaca_option::rate::active_curve(),
+    )
+    .is_err());
+    assert!(valued.delta_at(0.005).is_err());
 }
 
 #[test]

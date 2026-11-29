@@ -36,7 +36,7 @@ pub use market_structure::{
     analyze_market_structure, analyze_market_structure_with_options,
     filter_market_structure_records, gamma_exposure, gamma_exposure_with_mode,
 };
-pub use option_strategy::{OptionStrategy, unique_break_even_points};
+pub use option_strategy::{OptionStrategy, ValuationLeg, unique_break_even_points};
 pub use rate::{
     DEFAULT_RISK_FREE_RATE_CURVE, RiskFreeRatePoint, active_curve, clear_risk_free_rate_curve,
     install_risk_free_rate_curve, rate_on_curve, risk_free_rate_for_years,
