@@ -4,7 +4,7 @@ use redis::Commands;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-use super::positions::{PositionBook, SignedPosition};
+use super::positions::SignedPosition;
 
 const KEY_PREFIX: &str = "alpaca-mock:positions:";
 
@@ -91,10 +91,6 @@ impl PositionRedis {
     fn connection(&self) -> Result<redis::Connection, String> {
         self.client.get_connection().map_err(|error| error.to_string())
     }
-}
-
-pub(crate) fn restore_positions(book: &mut PositionBook, positions: Vec<SignedPosition>) {
-    book.replace_signed(positions);
 }
 
 fn encode_positions(positions: &[SignedPosition]) -> Vec<StoredPosition> {

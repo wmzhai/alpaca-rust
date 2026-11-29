@@ -312,8 +312,7 @@ impl MockServerState {
     }
 
     #[must_use]
-    #[must_use]
-    pub fn with_position_redis(mut self, store: PositionRedis) -> Self {
+    pub(crate) fn with_position_redis(mut self, store: PositionRedis) -> Self {
         Arc::get_mut(&mut self.inner)
             .expect("mock state should be uniquely owned during configuration")
             .position_redis = Some(store);

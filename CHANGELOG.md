@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## v0.35.6 - 2026-11-29
+
+- Pin the Rust toolchain to 1.100.1.
+- Drop the duplicate `must_use` on mock position setup. `with_position_redis` stays crate-private with `PositionRedis`.
+- Remove the unused `restore_positions` wrapper and the unused workspace `futures` dependency.
+- Move `alpaca-time`'s `serde_json` dependency to dev-dependencies.
+
 ## v0.35.5 - 2026-11-27
 
 - Slow the DynamicMarket ladder so opening and mid rungs wait longer. Wide Standard books add 45% and 55%. Wide Fast books add 60%. Narrow books still open at 50%.

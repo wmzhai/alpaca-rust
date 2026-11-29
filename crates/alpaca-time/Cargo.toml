@@ -20,4 +20,6 @@ path = "src/lib.rs"
 chrono.workspace = true
 chrono-tz.workspace = true
 serde.workspace = true
+
+[dev-dependencies]
 serde_json.workspace = true
