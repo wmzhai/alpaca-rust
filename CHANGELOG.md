@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## v0.35.8 - 2026-12-08
+
+- Group long-option exercise (`OPEXC`) with assignments. `option_records` now requests `OPEXC` beside `OPASN`, `OPEXP`, and `OPTRD`.
+
 ## v0.35.7 - 2026-11-29
 
 - Keep NYSE holiday and early-close dates on the stack.

@@ -71,7 +71,7 @@ impl ListRequest {
         let after_date = after_date
             .map(ToOwned::to_owned)
             .unwrap_or_else(default_option_records_after_date);
-        Self::for_types(&["OPASN", "OPEXP", "OPTRD"], Some(after_date.as_str()))
+        Self::for_types(&["OPASN", "OPEXC", "OPEXP", "OPTRD"], Some(after_date.as_str()))
     }
 
     pub(crate) fn into_query(self) -> Result<Vec<(String, String)>, Error> {
@@ -199,4 +199,19 @@ fn validate_required_text(name: &str, value: &str) -> Result<String, Error> {
 
 fn default_option_records_after_date() -> String {
     (Utc::now().with_timezone(&New_York).date_naive() - Duration::days(30)).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ListRequest;
+
+    #[test]
+    fn option_records_include_long_option_exercise() {
+        let request = ListRequest::option_records(Some("2026-01-01"));
+        let types = request.activity_types.expect("activity types");
+        assert!(types.iter().any(|item| item == "OPASN"));
+        assert!(types.iter().any(|item| item == "OPEXC"));
+        assert!(types.iter().any(|item| item == "OPEXP"));
+        assert!(types.iter().any(|item| item == "OPTRD"));
+    }
 }
