@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## v0.35.9 - 2026-12-12
+
+- Expand `DOTTED_SHARE_CLASSES` in `alpaca-data::symbols` to cover 14 dotted share classes (`BF.A`/`BF.B`, `BRK.A`/`BRK.B`, `CRD.A`/`CRD.B`, `CWEN.A`, `GEF.B`, `HEI.A`, `LEN.B`, `MOG.A`/`MOG.B`, `TAP.A`, `UHAL.B`).
+- Preserve dotted stock roots in `display_stock_symbol` while normalizing OCC roots and adjusted delivery suffixes to dotless provider roots in `options_underlying_symbol`.
+
 ## v0.35.8 - 2026-12-08
 
 - Group long-option exercise (`OPEXC`) with assignments. `option_records` now requests `OPEXC` beside `OPASN`, `OPEXP`, and `OPTRD`.
