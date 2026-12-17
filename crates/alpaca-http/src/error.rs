@@ -20,10 +20,22 @@ pub enum Error {
         message: String,
         meta: Option<ErrorMeta>,
     },
-    #[error("http status error")]
+    #[error("{}", format_http_status(.0))]
     HttpStatus(ErrorMeta),
-    #[error("rate limited")]
+    #[error("rate limited (http {})", .0.status())]
     RateLimited(ErrorMeta),
+}
+
+fn format_http_status(meta: &ErrorMeta) -> String {
+    let mut message = format!("http status {}", meta.status());
+    if let Some(operation) = meta.operation() {
+        message.push_str(&format!(" ({operation})"));
+    }
+    if let Some(snippet) = meta.body_snippet() {
+        message.push_str(": ");
+        message.push_str(snippet);
+    }
+    message
 }
 
 impl Error {

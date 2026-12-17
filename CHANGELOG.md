@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## v0.35.10 - 2026-12-17
+
+- Include HTTP status, operation, and sanitized response body snippet in `alpaca_http::Error::HttpStatus` formatting to aid broker rejection diagnostics.
+- Fail fast on definite HTTP 4xx (`400`/`403`/`422`) rejections in `alpaca_trade::orders::OrdersClient::create_resolved` with a single `recover_created_once` check instead of polling the full recovery backoff window.
+
 ## v0.35.9 - 2026-12-12
 
 - Expand `DOTTED_SHARE_CLASSES` in `alpaca-data::symbols` to cover 14 dotted share classes (`BF.A`/`BF.B`, `BRK.A`/`BRK.B`, `CRD.A`/`CRD.B`, `CWEN.A`, `GEF.B`, `HEI.A`, `LEN.B`, `MOG.A`/`MOG.B`, `TAP.A`, `UHAL.B`).

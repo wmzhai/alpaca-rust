@@ -83,6 +83,13 @@ impl OrdersClient {
                 order: self.wait_for(&created.id, target).await?,
                 recovered_after_request_error: false,
             }),
+            Err(error) if is_definite_create_rejection(&error) => match self
+                .recover_created_once(&recovery_request, target)
+                .await?
+            {
+                Some(resolved) => Ok(resolved),
+                None => Err(error),
+            },
             Err(error) => match self
                 .recover_create_by_client_order_id(&recovery_request, target)
                 .await?
@@ -399,6 +406,14 @@ fn validate_recovered_create_shape(request: &CreateRequest, order: &Order) -> Re
     }
 
     Ok(())
+}
+
+fn is_definite_create_rejection(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Http(alpaca_http::Error::HttpStatus(meta))
+            if matches!(meta.status(), 400 | 403 | 422)
+    )
 }
 
 fn wait_delay(attempt: usize) -> Duration {
