@@ -46,3 +46,17 @@ test('range helpers expose canonical week boundaries', () => {
     end_date: '2025-01-12',
   });
 });
+
+test('24/5 equity session helpers exclude weekend, holiday, and early-close blackouts', () => {
+  assert.equal(alpacaTime.session.isOvernightWindow('2026-12-18 20:00:00'), false);
+  assert.equal(alpacaTime.session.isOvernightWindow('2026-12-19 00:15:00'), false);
+  assert.equal(alpacaTime.session.isOvernightWindow('2026-12-20 19:59:59'), false);
+  assert.equal(alpacaTime.session.isOvernightWindow('2026-12-20 20:00:00'), true);
+  assert.equal(alpacaTime.session.isOvernightWindow('2026-05-24 20:00:00'), false);
+  assert.equal(alpacaTime.session.equitySessionAt('2026-12-19 00:15:00'), 'closed');
+  assert.equal(alpacaTime.session.equitySessionAt('2026-12-20 20:00:00'), 'overnight');
+  assert.equal(alpacaTime.session.equitySessionAt('2026-11-27 17:00:00'), 'closed');
+  assert.equal(alpacaTime.session.isEquityClosedAt('2026-12-18 20:00:00'), true);
+  assert.equal(alpacaTime.session.isEquityClosedAt('2026-12-20 20:00:00'), false);
+  assert.equal(alpacaTime.calendar.marketHoursForDate('2025-07-03').after_hours_close, '17:00');
+});

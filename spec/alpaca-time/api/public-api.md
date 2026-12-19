@@ -203,13 +203,17 @@ Notes:
 | API | Returns | Semantics |
 | --- | --- | --- |
 | `session.market_session_at(timestamp)` / `session.marketSessionAt(timestamp)` | `MarketSession` | returns `closed` on non-trading days |
+| `session.equity_session_at(timestamp)` / `session.equitySessionAt(timestamp)` | `EquitySession` | returns 24/5 equity session (`premarket`, `regular`, `after_hours`, `overnight`, `closed`) |
+| `session.equity_session_now()` / `session.equitySessionNow()` | `EquitySession` | current 24/5 equity session |
 | `session.is_premarket_at(timestamp)` / `session.isPremarketAt(timestamp)` | `boolean` | returns `false` for invalid inputs |
 | `session.is_regular_session_at(timestamp)` / `session.isRegularSessionAt(timestamp)` | `boolean` | returns `false` for invalid inputs |
 | `session.is_after_hours_at(timestamp)` / `session.isAfterHoursAt(timestamp)` | `boolean` | returns `false` for invalid inputs |
+| `session.is_equity_closed_at(timestamp)` / `session.isEquityClosedAt(timestamp)` | `boolean` | returns `true` only during full equity market blackout (weekends, holidays, post-early-close blackout) |
+| `session.is_equity_closed_now()` / `session.isEquityClosedNow()` | `boolean` | whether the current time is inside a full equity market blackout |
 | `session.is_in_window(timestamp, start, end)` / `session.isInWindow(timestamp, start, end)` | `boolean` | uses a closed-open interval `[start, end)` and returns `false` for invalid inputs |
-| `session.is_overnight_window(timestamp)` / `session.isOvernightWindow(timestamp)` | `boolean` | currently defined as `20:00-03:59` |
+| `session.is_overnight_window(timestamp)` / `session.isOvernightWindow(timestamp)` | `boolean` | active 24/5 overnight session (`20:00-23:59` when today is not early-close and tomorrow is a trading day, or `00:00-03:59` when today is a trading day and yesterday was not early-close) |
 | `session.is_regular_session_now()` / `session.isRegularSessionNow()` | `boolean` | whether the current time is inside the regular session |
-| `session.is_overnight_now()` / `session.isOvernightNow()` | `boolean` | whether the current time is inside the overnight window |
+| `session.is_overnight_now()` / `session.isOvernightNow()` | `boolean` | whether the current time is inside an active overnight window |
 | `session.is_in_window_now(start, end)` / `session.isInWindowNow(start, end)` | `boolean` | whether the current time falls inside the given window |
 
 ## `expiration`

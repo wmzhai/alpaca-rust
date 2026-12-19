@@ -38,6 +38,16 @@ pub enum MarketSession {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EquitySession {
+    Premarket,
+    Regular,
+    AfterHours,
+    Overnight,
+    Closed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WeekdayCode {
     Mon,

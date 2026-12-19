@@ -1,10 +1,35 @@
 use crate::calendar::{hhmm_to_total_minutes, market_hours_for_date};
 use crate::clock::{now, parts};
 use crate::error::TimeResult;
-use crate::types::{MarketSession, TimestampParts};
+use crate::range::add_days;
+use crate::types::{EquitySession, MarketSession, TimestampParts};
 
 fn timestamp_parts(timestamp: &str) -> TimeResult<TimestampParts> {
     parts(Some(timestamp))
+}
+
+fn is_overnight_parts(parts: &TimestampParts) -> TimeResult<bool> {
+    if parts.hour < 4 {
+        let today = market_hours_for_date(&parts.date)?;
+        if !today.is_trading_date {
+            return Ok(false);
+        }
+        let prev_date = add_days(&parts.date, -1)?;
+        let prev = market_hours_for_date(&prev_date)?;
+        return Ok(!prev.is_early_close);
+    }
+
+    if parts.hour >= 20 {
+        let today = market_hours_for_date(&parts.date)?;
+        if today.is_early_close {
+            return Ok(false);
+        }
+        let next_date = add_days(&parts.date, 1)?;
+        let next = market_hours_for_date(&next_date)?;
+        return Ok(next.is_trading_date);
+    }
+
+    Ok(false)
 }
 
 pub fn market_session_at(timestamp: &str) -> TimeResult<MarketSession> {
@@ -32,6 +57,20 @@ pub fn market_session_at(timestamp: &str) -> TimeResult<MarketSession> {
     }
 }
 
+pub fn equity_session_at(timestamp: &str) -> TimeResult<EquitySession> {
+    let parts = timestamp_parts(timestamp)?;
+    if is_overnight_parts(&parts)? {
+        return Ok(EquitySession::Overnight);
+    }
+
+    Ok(match market_session_at(&parts.timestamp)? {
+        MarketSession::Premarket => EquitySession::Premarket,
+        MarketSession::Regular => EquitySession::Regular,
+        MarketSession::AfterHours => EquitySession::AfterHours,
+        MarketSession::Closed => EquitySession::Closed,
+    })
+}
+
 pub fn is_premarket_at(timestamp: &str) -> bool {
     matches!(market_session_at(timestamp), Ok(MarketSession::Premarket))
 }
@@ -42,6 +81,10 @@ pub fn is_regular_session_at(timestamp: &str) -> bool {
 
 pub fn is_after_hours_at(timestamp: &str) -> bool {
     matches!(market_session_at(timestamp), Ok(MarketSession::AfterHours))
+}
+
+pub fn is_equity_closed_at(timestamp: &str) -> bool {
+    matches!(equity_session_at(timestamp), Ok(EquitySession::Closed))
 }
 
 pub fn is_in_window(timestamp: &str, start: &str, end: &str) -> bool {
@@ -65,8 +108,12 @@ pub fn is_in_window(timestamp: &str, start: &str, end: &str) -> bool {
 
 pub fn is_overnight_window(timestamp: &str) -> bool {
     timestamp_parts(timestamp)
-        .map(|parts| parts.hour >= 20 || parts.hour < 4)
+        .and_then(|parts| is_overnight_parts(&parts))
         .unwrap_or(false)
+}
+
+pub fn equity_session_now() -> EquitySession {
+    equity_session_at(&now()).unwrap_or(EquitySession::Closed)
 }
 
 pub fn is_regular_session_now() -> bool {
@@ -75,6 +122,10 @@ pub fn is_regular_session_now() -> bool {
 
 pub fn is_overnight_now() -> bool {
     is_overnight_window(&now())
+}
+
+pub fn is_equity_closed_now() -> bool {
+    is_equity_closed_at(&now())
 }
 
 pub fn is_in_window_now(start: &str, end: &str) -> bool {

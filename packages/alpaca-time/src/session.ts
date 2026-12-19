@@ -1,9 +1,32 @@
 import { marketHoursForDate } from './calendar';
 import { minutesFromHhmm, now, parts } from './clock';
-import type { HhmmString, MarketSession, TimestampParts } from './types';
+import { addDays } from './range';
+import type { EquitySession, HhmmString, MarketSession, TimestampParts } from './types';
 
 function timestampParts(timestamp: string): TimestampParts {
   return parts(timestamp);
+}
+
+function isOvernightParts(parsed: TimestampParts): boolean {
+  if (parsed.hour < 4) {
+    const today = marketHoursForDate(parsed.date);
+    if (!today.is_trading_date) {
+      return false;
+    }
+    const prev = marketHoursForDate(addDays(parsed.date, -1));
+    return !prev.is_early_close;
+  }
+
+  if (parsed.hour >= 20) {
+    const today = marketHoursForDate(parsed.date);
+    if (today.is_early_close) {
+      return false;
+    }
+    const next = marketHoursForDate(addDays(parsed.date, 1));
+    return next.is_trading_date;
+  }
+
+  return false;
 }
 
 export function marketSessionAt(timestamp: string): MarketSession {
@@ -32,6 +55,14 @@ export function marketSessionAt(timestamp: string): MarketSession {
   return 'closed';
 }
 
+export function equitySessionAt(timestamp: string): EquitySession {
+  const parsed = timestampParts(timestamp);
+  if (isOvernightParts(parsed)) {
+    return 'overnight';
+  }
+  return marketSessionAt(parsed.timestamp);
+}
+
 export function isPremarketAt(timestamp: string): boolean {
   try {
     return marketSessionAt(timestamp) === 'premarket';
@@ -56,6 +87,14 @@ export function isAfterHoursAt(timestamp: string): boolean {
   }
 }
 
+export function isEquityClosedAt(timestamp: string): boolean {
+  try {
+    return equitySessionAt(timestamp) === 'closed';
+  } catch {
+    return false;
+  }
+}
+
 export function isInWindow(timestamp: string, start: HhmmString, end: HhmmString): boolean {
   try {
     const current = minutesFromHhmm(timestampParts(timestamp).hhmm_string);
@@ -74,10 +113,17 @@ export function isInWindow(timestamp: string, start: HhmmString, end: HhmmString
 
 export function isOvernightWindow(timestamp: string): boolean {
   try {
-    const parsed = timestampParts(timestamp);
-    return parsed.hour >= 20 || parsed.hour < 4;
+    return isOvernightParts(timestampParts(timestamp));
   } catch {
     return false;
+  }
+}
+
+export function equitySessionNow(): EquitySession {
+  try {
+    return equitySessionAt(now());
+  } catch {
+    return 'closed';
   }
 }
 
@@ -87,6 +133,10 @@ export function isRegularSessionNow(): boolean {
 
 export function isOvernightNow(): boolean {
   return isOvernightWindow(now());
+}
+
+export function isEquityClosedNow(): boolean {
+  return isEquityClosedAt(now());
 }
 
 export function isInWindowNow(start: HhmmString, end: HhmmString): boolean {

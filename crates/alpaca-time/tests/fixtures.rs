@@ -135,7 +135,15 @@ fn run_case(case: &Value) -> Value {
             session::market_session_at(input.get("timestamp").unwrap().as_str().unwrap()).unwrap(),
         )
         .unwrap(),
+        "session.equity_session_at" => serde_json::to_value(
+            session::equity_session_at(input.get("timestamp").unwrap().as_str().unwrap()).unwrap(),
+        )
+        .unwrap(),
         "session.is_overnight_window" => serde_json::to_value(session::is_overnight_window(
+            input.get("timestamp").unwrap().as_str().unwrap(),
+        ))
+        .unwrap(),
+        "session.is_equity_closed_at" => serde_json::to_value(session::is_equity_closed_at(
             input.get("timestamp").unwrap().as_str().unwrap(),
         ))
         .unwrap(),

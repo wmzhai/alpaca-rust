@@ -110,6 +110,96 @@
       "expected": {
         "value": false
       }
+    },
+    {
+      "id": "friday-evening-weekend-not-overnight",
+      "api": "session.is_overnight_window",
+      "input": {
+        "timestamp": "2026-12-18 20:00:00"
+      },
+      "expected": {
+        "value": false
+      }
+    },
+    {
+      "id": "saturday-early-morning-not-overnight",
+      "api": "session.is_overnight_window",
+      "input": {
+        "timestamp": "2026-12-19 00:15:00"
+      },
+      "expected": {
+        "value": false
+      }
+    },
+    {
+      "id": "sunday-evening-opens-overnight",
+      "api": "session.is_overnight_window",
+      "input": {
+        "timestamp": "2026-12-20 20:00:00"
+      },
+      "expected": {
+        "value": true
+      }
+    },
+    {
+      "id": "sunday-evening-before-holiday-not-overnight",
+      "api": "session.is_overnight_window",
+      "input": {
+        "timestamp": "2026-05-24 20:00:00"
+      },
+      "expected": {
+        "value": false
+      }
+    },
+    {
+      "id": "equity-session-saturday-closed",
+      "api": "session.equity_session_at",
+      "input": {
+        "timestamp": "2026-12-19 12:00:00"
+      },
+      "expected": {
+        "value": "closed"
+      }
+    },
+    {
+      "id": "equity-session-sunday-overnight",
+      "api": "session.equity_session_at",
+      "input": {
+        "timestamp": "2026-12-20 20:00:00"
+      },
+      "expected": {
+        "value": "overnight"
+      }
+    },
+    {
+      "id": "equity-session-early-close-blackout",
+      "api": "session.equity_session_at",
+      "input": {
+        "timestamp": "2026-11-27 17:00:00"
+      },
+      "expected": {
+        "value": "closed"
+      }
+    },
+    {
+      "id": "equity-closed-weekend-night",
+      "api": "session.is_equity_closed_at",
+      "input": {
+        "timestamp": "2026-12-18 20:00:00"
+      },
+      "expected": {
+        "value": true
+      }
+    },
+    {
+      "id": "equity-not-closed-sunday-overnight",
+      "api": "session.is_equity_closed_at",
+      "input": {
+        "timestamp": "2026-12-20 20:00:00"
+      },
+      "expected": {
+        "value": false
+      }
     }
   ]
 }

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## v0.35.11 - 2026-12-19
+
+- Fix `alpaca-time` `after_hours_close` on early-close trading days to `17:00 ET` and enforce calendar-aware U.S. 24/5 overnight windows in `is_overnight_window` / `isOvernightWindow` so weekends, market holidays, and post-early-close hours no longer route to stale `BOATS` feeds; add `EquitySession` (`Premarket`, `Regular`, `AfterHours`, `Overnight`, `Closed`) and `equity_session_at` / `equity_session_now` / `is_equity_closed_at` / `is_equity_closed_now` in both Rust and `@alpaca/time`.
+- Add unified 24/7 stock quote resolution (`StockQuote`, `resolve_stock_quote`, `fetch_stock_quotes`, `fetch_stock_quote`, and `AlpacaData::{stocks, stock, live_stock_quotes, live_stock_quote, watch_stocks, refresh_stocks}`) in `alpaca-facade`: lock closed-session prices to the last completed trading day's official SIP close (`daily_bar.c` with `prev_daily_bar.c` fallback), fetch `BOATS` + `SIP` concurrently during real overnight windows with session-start timestamp freshness and stub-quote filtering, and route `bars_request` and `snapshot_stock_prices` to `SIP`.
+
 ## v0.35.10 - 2026-12-17
 
 - Include HTTP status, operation, and sanitized response body snippet in `alpaca_http::Error::HttpStatus` formatting to aid broker rejection diagnostics.

@@ -1,6 +1,7 @@
 use crate::{
-    apply_optionstrat_premium_model, map_snapshots_with_pricing_references,
-    pricing_references_for_snapshots, underlying_display_symbols,
+    StockQuote, apply_optionstrat_premium_model, fetch_stock_quote, fetch_stock_quotes,
+    map_snapshots_with_pricing_references, pricing_references_for_snapshots,
+    underlying_display_symbols,
 };
 use ::chrono::NaiveDateTime;
 use alpaca_data::Client;
@@ -270,9 +271,7 @@ async fn snapshot_stock_prices(
         .stocks()
         .snapshots(StockSnapshotsRequest {
             symbols: resolved,
-            feed: Some(preferred_stock_feed(session::is_overnight_window(
-                &clock::now(),
-            ))),
+            feed: Some(preferred_stock_feed(false)),
             currency: None,
         })
         .await
@@ -394,6 +393,14 @@ async fn close_prices_from_client(
 }
 
 #[derive(Default)]
+struct StockCache {
+    subscribed: HashSet<String>,
+    values: HashMap<String, CachedEntry<StockQuote>>,
+    empty: HashMap<String, Instant>,
+    updated_at: Option<NaiveDateTime>,
+}
+
+#[derive(Default)]
 struct OptionCache {
     subscribed: HashSet<String>,
     values: HashMap<String, CachedEntry<OptionSnapshot>>,
@@ -447,6 +454,8 @@ impl BarsWindow {
 pub struct AlpacaData {
     pub raw: CachedClient,
     config: AlpacaDataConfig,
+    stock_operations: Mutex<()>,
+    stocks: RwLock<StockCache>,
     option_operations: Mutex<()>,
     options: RwLock<OptionCache>,
 }
@@ -457,6 +466,8 @@ impl AlpacaData {
         Self {
             raw,
             config,
+            stock_operations: Mutex::new(()),
+            stocks: RwLock::new(StockCache::default()),
             option_operations: Mutex::new(()),
             options: RwLock::new(OptionCache::default()),
         }
@@ -551,9 +562,7 @@ impl AlpacaData {
             end: None,
             limit: 10_000,
             adjustment: None,
-            feed: Some(preferred_stock_feed(session::is_overnight_window(
-                &clock::now(),
-            ))),
+            feed: Some(preferred_stock_feed(false)),
             currency: None,
             chunk_size: 25,
         }
@@ -569,6 +578,89 @@ impl AlpacaData {
 
     pub fn month_bars_request(symbols: &[String]) -> StockBarsRequest {
         Self::bars_request(BarsWindow::Month, symbols)
+    }
+
+    pub async fn stocks<S: AsRef<str>>(
+        &self,
+        symbols: &[S],
+    ) -> Result<HashMap<String, StockQuote>> {
+        self.ensure_stocks(symbols).await
+    }
+
+    pub async fn stock(&self, symbol: &str) -> Option<StockQuote> {
+        let symbol = symbol.trim();
+        if symbol.is_empty() {
+            return None;
+        }
+        self.stocks(&[symbol]).await.ok()?.remove(symbol)
+    }
+
+    pub async fn live_stock_quotes<S: AsRef<str>>(
+        &self,
+        symbols: &[S],
+    ) -> Result<HashMap<String, StockQuote>> {
+        fetch_stock_quotes(self.sdk(), symbols).await
+    }
+
+    pub async fn live_stock_quote(&self, symbol: &str) -> Result<StockQuote> {
+        fetch_stock_quote(self.sdk(), symbol).await
+    }
+
+    pub async fn watch_stocks(&self, symbols: &[String]) {
+        let normalized = Self::normalize_stock_symbols(symbols);
+        if normalized.is_empty() {
+            return;
+        }
+        let resolved = Self::unique_resolved_symbols(&normalized);
+        let _operation = self.stock_operations.lock().await;
+        let mut cache = self.stocks.write().await;
+        cache.subscribed.extend(resolved);
+    }
+
+    pub async fn refresh_stocks(&self) -> Result<usize> {
+        let _operation = self.stock_operations.lock().await;
+        let symbols = {
+            let cache = self.stocks.read().await;
+            cache.subscribed.iter().cloned().collect::<Vec<_>>()
+        };
+
+        if symbols.is_empty() {
+            let mut cache = self.stocks.write().await;
+            cache.values.clear();
+            cache.empty.clear();
+            cache.updated_at = Some(Self::now_timestamp());
+            return Ok(0);
+        }
+
+        let fetched = fetch_stock_quotes(self.sdk(), &symbols)
+            .await
+            .context("failed to refresh stock quotes")?;
+        let count = fetched.len();
+        let stored_at = Instant::now();
+        let empty = symbols
+            .iter()
+            .filter(|symbol| !fetched.contains_key(*symbol))
+            .cloned()
+            .map(|symbol| (symbol, stored_at))
+            .collect::<HashMap<_, _>>();
+        let values = fetched
+            .into_iter()
+            .map(|(symbol, quote)| {
+                (
+                    symbol,
+                    CachedEntry {
+                        value: quote,
+                        stored_at,
+                    },
+                )
+            })
+            .collect();
+
+        let mut cache = self.stocks.write().await;
+        cache.values = values;
+        cache.empty = empty;
+        cache.updated_at = Some(Self::now_timestamp());
+        Ok(count)
     }
 
     pub async fn options<S: AsRef<str>>(
@@ -731,8 +823,9 @@ impl AlpacaData {
 
     pub async fn stats(&self) -> CacheStats {
         let raw = self.raw.stats().await;
+        let stocks = self.stocks.read().await;
         let options = self.options.read().await;
-        Self::compose_stats(raw, &options)
+        Self::compose_stats(raw, &stocks, &options)
     }
 
     pub async fn watch_options(&self, contracts: &[String]) {
@@ -797,6 +890,66 @@ impl AlpacaData {
         tracing::info!(
             "[MarketCache] cleared option facade cache while keeping raw stock and bar caches"
         );
+    }
+
+    async fn ensure_stocks<S: AsRef<str>>(
+        &self,
+        symbols: &[S],
+    ) -> Result<HashMap<String, StockQuote>> {
+        let requested = Self::normalize_stock_symbols(symbols);
+        if requested.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let resolved = Self::unique_resolved_symbols(&requested);
+        let ttl = self.raw.price_ttl();
+        let now = Instant::now();
+        let (mut hits, missing) = {
+            let cache = self.stocks.read().await;
+            collect_cached_hits(&resolved, &cache.values, &cache.empty, ttl, now)
+        };
+
+        if !missing.is_empty() {
+            let _operation = self.stock_operations.lock().await;
+            let now = Instant::now();
+            let current = {
+                let cache = self.stocks.read().await;
+                collect_cached_hits(&resolved, &cache.values, &cache.empty, ttl, now)
+            };
+            hits = current.0;
+            let missing = current.1;
+            if !missing.is_empty() {
+                let fetched = fetch_stock_quotes(self.sdk(), &missing).await?;
+                let stored_at = Instant::now();
+                let mut cache = self.stocks.write().await;
+                for symbol in &missing {
+                    if let Some(quote) = fetched.get(symbol) {
+                        cache.values.insert(
+                            symbol.clone(),
+                            CachedEntry {
+                                value: quote.clone(),
+                                stored_at,
+                            },
+                        );
+                        cache.empty.remove(symbol);
+                        hits.insert(symbol.clone(), quote.clone());
+                    } else {
+                        cache.values.remove(symbol);
+                        cache.empty.insert(symbol.clone(), stored_at);
+                    }
+                }
+                cache.updated_at = Some(Self::now_timestamp());
+            }
+        }
+
+        Ok(requested
+            .into_iter()
+            .filter_map(|(original, resolved)| {
+                let mut quote = hits.get(&resolved)?.clone();
+                quote.symbol = original.clone();
+                Some((original, quote))
+            })
+            .collect())
     }
 
     async fn ensure_options<S: AsRef<str>>(
@@ -938,18 +1091,37 @@ impl AlpacaData {
         map_live_snapshots_from_client(self.sdk(), snapshots, known_prices, dividend_yield).await
     }
 
-    fn compose_stats(raw: RawCacheStats, options: &OptionCache) -> CacheStats {
+    fn compose_stats(raw: RawCacheStats, stocks: &StockCache, options: &OptionCache) -> CacheStats {
+        let use_facade_stocks = stocks.updated_at.is_some()
+            || !stocks.subscribed.is_empty()
+            || !stocks.values.is_empty();
         CacheStats {
-            subscribed_symbols: raw.subscribed_symbols,
+            subscribed_symbols: if use_facade_stocks {
+                stocks.subscribed.len()
+            } else {
+                raw.subscribed_symbols
+            },
             subscribed_contracts: options.subscribed.len(),
             subscribed_bar_requests: raw.subscribed_bar_requests,
-            cached_stocks: raw.cached_stocks,
+            cached_stocks: if use_facade_stocks {
+                stocks.values.len()
+            } else {
+                raw.cached_stocks
+            },
             cached_options: options.values.len(),
-            unavailable_stocks: raw.unavailable_stocks,
+            unavailable_stocks: if use_facade_stocks {
+                stocks.empty.len()
+            } else {
+                raw.unavailable_stocks
+            },
             unavailable_raw_options: raw.unavailable_options,
             unavailable_options: options.empty.len(),
             cached_bar_symbols: raw.cached_bar_symbols,
-            stocks_updated_at: raw.stocks_updated_at,
+            stocks_updated_at: if use_facade_stocks {
+                Self::format_datetime(stocks.updated_at)
+            } else {
+                raw.stocks_updated_at
+            },
             options_updated_at: raw.options_updated_at,
             contracts_updated_at: Self::format_datetime(options.updated_at),
             bars_updated_at: raw.bars_updated_at,

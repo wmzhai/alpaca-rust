@@ -185,7 +185,7 @@ pub fn market_hours_for_date(date: &str) -> TimeResult<MarketHours> {
         premarket_open: Some("04:00".to_string()),
         regular_open: Some("09:30".to_string()),
         regular_close: Some(if is_early_close { "13:00" } else { "16:00" }.to_string()),
-        after_hours_close: Some("20:00".to_string()),
+        after_hours_close: Some(if is_early_close { "17:00" } else { "20:00" }.to_string()),
     })
 }
 

@@ -209,7 +209,7 @@ export function marketHoursForDate(date: string): MarketHours {
     premarket_open: '04:00',
     regular_open: '09:30',
     regular_close: is_early_close ? '13:00' : '16:00',
-    after_hours_close: '20:00',
+    after_hours_close: is_early_close ? '17:00' : '20:00',
   };
 }
 

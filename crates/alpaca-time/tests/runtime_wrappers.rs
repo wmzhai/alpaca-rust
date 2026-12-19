@@ -50,12 +50,21 @@ fn session_bool_helpers_absorb_invalid_input() {
         session::is_overnight_window(&clock::now())
     );
     assert_eq!(
+        session::is_equity_closed_now(),
+        session::is_equity_closed_at(&clock::now())
+    );
+    assert_eq!(
+        session::equity_session_now(),
+        session::equity_session_at(&clock::now()).unwrap()
+    );
+    assert_eq!(
         session::is_in_window_now("09:30", "16:00"),
         session::is_in_window(&clock::now(), "09:30", "16:00")
     );
     assert!(!session::is_regular_session_at("bad-timestamp"));
     assert!(!session::is_in_window("bad-timestamp", "09:30", "16:00"));
     assert!(!session::is_overnight_window("bad-timestamp"));
+    assert!(!session::is_equity_closed_at("bad-timestamp"));
 }
 
 #[test]

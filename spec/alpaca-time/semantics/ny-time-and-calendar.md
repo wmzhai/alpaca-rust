@@ -47,20 +47,23 @@ On trading days:
 
 - `premarket`: `04:00:00 <= t < 09:30:00`
 - `regular`: `09:30:00 <= t < regular_close`
-- `after_hours`: `regular_close <= t < 20:00:00`
+- `after_hours`: `regular_close <= t < after_hours_close`
 - `closed`: all other times
 
 Where:
 
-- `regular_close = 16:00:00` on normal trading days
-- `regular_close = 13:00:00` on early-close days
+- `regular_close = 16:00:00` and `after_hours_close = 20:00:00` on normal trading days
+- `regular_close = 13:00:00` and `after_hours_close = 17:00:00` on early-close days
 - non-trading days are `closed` for the full day
 
-An additional provider-facing helper remains available:
+24/5 U.S. equity session and overnight routing helpers:
 
 - `session.is_overnight_window(timestamp)`
-- defined as `20:00:00 <= t` or `t < 04:00:00`
-- this does not extend `MarketSession`; it only serves overnight-feed routing and checks
+  - `20:00:00 <= t` only when today is not an early-close day and tomorrow is a trading day (e.g., Sunday 20:00 before a trading Monday through Thursday 20:00 before a trading Friday)
+  - `t < 04:00:00` only when today is a trading day and yesterday was not an early-close day
+  - weekend evenings/early mornings, holidays, and early-close evenings return `false`
+- `session.equity_session_at(timestamp)` returns `EquitySession` (`premarket`, `regular`, `after_hours`, `overnight`, `closed`)
+- `session.is_equity_closed_at(timestamp)` returns `true` only during full equity market blackouts (outside premarket, regular, after-hours, and active overnight)
 
 ## Holidays and Early Close Days
 

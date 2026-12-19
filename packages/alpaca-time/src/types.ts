@@ -4,6 +4,7 @@ export type ComparableTimeInput = NyDateString | NyTimestampString;
 export type HhmmString = string;
 export type WeekdayCode = 'mon' | 'tue' | 'wed' | 'thu' | 'fri' | 'sat' | 'sun';
 export type MarketSession = 'premarket' | 'regular' | 'after_hours' | 'closed';
+export type EquitySession = 'premarket' | 'regular' | 'after_hours' | 'overnight' | 'closed';
 export type DayCountBasis = 'ACT/365' | 'ACT/365.25' | 'ACT/360';
 
 export type DurationSign = -1 | 0 | 1;

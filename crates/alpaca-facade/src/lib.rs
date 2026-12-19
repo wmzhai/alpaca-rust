@@ -7,8 +7,10 @@
 
 pub mod data;
 pub mod options;
+pub mod stocks;
 
 pub use data::*;
 pub use options::*;
+pub use stocks::*;
 
 pub type FacadeResult<T> = Result<T, anyhow::Error>;
