@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## v0.35.12 - 2026-12-20
+
+- Upgrade `alpaca_option::iv_window::interpolate_term_iv` from linear-IV interpolation to total-variance (`sigma^2 * T`) linear interpolation with invalid-node filtering, calendar no-arbitrage non-negative variance-slope right extrapolation, and a zero-allocation fast path on sorted inputs; add `interpolate_term_iv_bounded` to cap extrapolation distance while preserving `TermIvQuality` (`Observed`, `Interpolated`, `Extrapolated`, `Unavailable`).
+
 ## v0.35.11 - 2026-12-19
 
 - Fix `alpaca-time` `after_hours_close` on early-close trading days to `17:00 ET` and enforce calendar-aware U.S. 24/5 overnight windows in `is_overnight_window` / `isOvernightWindow` so weekends, market holidays, and post-early-close hours no longer route to stale `BOATS` feeds; add `EquitySession` (`Premarket`, `Regular`, `AfterHours`, `Overnight`, `Closed`) and `equity_session_at` / `equity_session_now` / `is_equity_closed_at` / `is_equity_closed_now` in both Rust and `@alpaca/time`.

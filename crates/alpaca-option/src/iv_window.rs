@@ -107,60 +107,131 @@ pub fn round_iv(value: f64) -> f64 {
     (value * 1_000_000.0).round() / 1_000_000.0
 }
 
-/// Same numeric rules as the option-service term curve. Exact nodes are
-/// observed. Interior gaps are interpolated. Outside the node span, or a flat
-/// copy of the nearest node, is extrapolated and must not drive a new risk
-/// suggestion. `days < 7` without an exact node is unavailable.
-pub fn interpolate_term_iv(points: &[(i32, f64)], days: i32) -> TermIvValue {
-    if points.is_empty() {
-        return TermIvValue { iv: None, quality: TermIvQuality::Unavailable };
+fn is_valid_term_node(days: i32, iv: f64) -> bool {
+    days > 0 && iv.is_finite() && iv > 0.0 && iv < 10.0
+}
+
+fn is_strictly_sorted_valid_nodes(points: &[(i32, f64)]) -> bool {
+    let mut prev_days = 0;
+    for &(days, iv) in points {
+        if !is_valid_term_node(days, iv) || days <= prev_days {
+            return false;
+        }
+        prev_days = days;
     }
-    let mut nodes = points.to_vec();
-    nodes.sort_by_key(|point| point.0);
-    nodes.dedup_by_key(|point| point.0);
-    if let Some((_, iv)) = nodes.iter().find(|point| point.0 == days) {
-        return TermIvValue {
-            iv: Some(round_iv(*iv)),
-            quality: TermIvQuality::Observed,
-        };
-    }
+    !points.is_empty()
+}
+
+fn evaluate_sorted_term_iv(
+    nodes: &[(i32, f64)],
+    days: i32,
+    max_extrapolation_days: Option<i32>,
+) -> TermIvValue {
+    let insert_idx = match nodes.binary_search_by_key(&days, |point| point.0) {
+        Ok(index) => {
+            return TermIvValue {
+                iv: Some(round_iv(nodes[index].1)),
+                quality: TermIvQuality::Observed,
+            };
+        }
+        Err(index) => index,
+    };
     if days < 7 {
         return TermIvValue { iv: None, quality: TermIvQuality::Unavailable };
     }
-    let Some(first) = nodes.first().copied() else {
-        return TermIvValue { iv: None, quality: TermIvQuality::Unavailable };
-    };
-    let Some(last) = nodes.last().copied() else {
-        return TermIvValue { iv: None, quality: TermIvQuality::Unavailable };
-    };
+    let first = nodes[0];
+    let last = nodes[nodes.len() - 1];
     if days < first.0 {
+        if let Some(max_extrap) = max_extrapolation_days
+            && i64::from(first.0) - i64::from(days) > i64::from(max_extrap)
+        {
+            return TermIvValue { iv: None, quality: TermIvQuality::Unavailable };
+        }
         return TermIvValue {
             iv: Some(round_iv(first.1)),
             quality: TermIvQuality::Extrapolated,
         };
     }
     if days > last.0 {
+        if let Some(max_extrap) = max_extrapolation_days
+            && i64::from(days) - i64::from(last.0) > i64::from(max_extrap)
+        {
+            return TermIvValue { iv: None, quality: TermIvQuality::Unavailable };
+        }
         let iv = if nodes.len() >= 2 {
-            let previous = nodes[nodes.len() - 2];
-            let slope = (last.1 - previous.1) / ((last.0 - previous.0) as f64);
-            round_iv((last.1 + slope * ((days - last.0) as f64)).max(0.0))
+            let prev = nodes[nodes.len() - 2];
+            let t_last = last.0 as f64;
+            let t_prev = prev.0 as f64;
+            let v_last = last.1 * last.1 * t_last;
+            let v_prev = prev.1 * prev.1 * t_prev;
+            let v_slope = ((v_last - v_prev) / (t_last - t_prev)).max(0.0);
+            let t = days as f64;
+            let var = v_last + v_slope * (t - t_last);
+            round_iv((var / t).max(0.0).sqrt())
         } else {
             round_iv(last.1)
         };
         return TermIvValue { iv: Some(iv), quality: TermIvQuality::Extrapolated };
     }
-    for window in nodes.windows(2) {
-        let (left_days, left_iv) = window[0];
-        let (right_days, right_iv) = window[1];
-        if days > left_days && days < right_days {
-            let ratio = (days - left_days) as f64 / (right_days - left_days) as f64;
-            return TermIvValue {
-                iv: Some(round_iv(left_iv + ratio * (right_iv - left_iv))),
-                quality: TermIvQuality::Interpolated,
-            };
-        }
+    if insert_idx > 0 && insert_idx < nodes.len() {
+        let (left_days, left_iv) = nodes[insert_idx - 1];
+        let (right_days, right_iv) = nodes[insert_idx];
+        let t_left = left_days as f64;
+        let t_right = right_days as f64;
+        let t = days as f64;
+        let w = (t - t_left) / (t_right - t_left);
+        let var = (1.0 - w) * (left_iv * left_iv * t_left) + w * (right_iv * right_iv * t_right);
+        return TermIvValue {
+            iv: Some(round_iv((var / t).max(0.0).sqrt())),
+            quality: TermIvQuality::Interpolated,
+        };
     }
     TermIvValue { iv: None, quality: TermIvQuality::Unavailable }
+}
+
+fn interpolate_term_iv_with_bound(
+    points: &[(i32, f64)],
+    days: i32,
+    max_extrapolation_days: Option<i32>,
+) -> TermIvValue {
+    if points.is_empty() {
+        return TermIvValue { iv: None, quality: TermIvQuality::Unavailable };
+    }
+    if is_strictly_sorted_valid_nodes(points) {
+        return evaluate_sorted_term_iv(points, days, max_extrapolation_days);
+    }
+    let mut nodes: Vec<(i32, f64)> = points
+        .iter()
+        .copied()
+        .filter(|&(d, iv)| is_valid_term_node(d, iv))
+        .collect();
+    if nodes.is_empty() {
+        return TermIvValue { iv: None, quality: TermIvQuality::Unavailable };
+    }
+    nodes.sort_by_key(|point| point.0);
+    nodes.dedup_by_key(|point| point.0);
+    evaluate_sorted_term_iv(&nodes, days, max_extrapolation_days)
+}
+
+/// Evaluates fixed-tenor IV via total-variance (`sigma^2 * T`) linear interpolation.
+/// Exact valid nodes (`0 < iv < 10`, `d > 0`) are `Observed`. Interior brackets are
+/// `Interpolated` linearly in total variance. Below the shortest node uses flat IV
+/// extrapolation; above the longest node extrapolates total variance linearly with a
+/// non-negative variance slope (calendar no-arbitrage). Targets with `days < 7`
+/// without an exact node return `Unavailable`.
+pub fn interpolate_term_iv(points: &[(i32, f64)], days: i32) -> TermIvValue {
+    interpolate_term_iv_with_bound(points, days, None)
+}
+
+/// Same total-variance interpolation as [`interpolate_term_iv`], except extrapolated
+/// estimates are downgraded to `Unavailable` whenever the nearest valid node is more
+/// than `max_extrapolation_days` calendar days away from `days`.
+pub fn interpolate_term_iv_bounded(
+    points: &[(i32, f64)],
+    days: i32,
+    max_extrapolation_days: i32,
+) -> TermIvValue {
+    interpolate_term_iv_with_bound(points, days, Some(max_extrapolation_days))
 }
 
 pub fn term_ratio(sigma_short: f64, sigma_long: f64) -> Option<f64> {
@@ -291,5 +362,114 @@ mod tests {
         let move_30 = expected_move(100.0, 0.20, 30.0).unwrap();
         let scaled = 100.0 * sigma_30_move_scale(0.20).unwrap();
         assert!((move_30 - scaled).abs() < 1e-12);
+    }
+
+    #[test]
+    fn total_variance_interior_interpolation_preserves_linear_variance() {
+        // Steep earnings-like backwardation: 10d IV = 0.80, 40d IV = 0.30.
+        // Linear IV at 30d would be 0.80 + (20/30)*(0.30 - 0.80) = 0.466667.
+        // Total variance at 10d = 0.64 * 10 = 6.40; at 40d = 0.09 * 40 = 3.60.
+        // Wait: even better, test a normal upward/steep curve and an event backwardation curve!
+        let contango = [(10, 0.20), (40, 0.50)];
+        let mid_20 = interpolate_term_iv(&contango, 20);
+        let mid_30 = interpolate_term_iv(&contango, 30);
+        assert_eq!(mid_20.quality, TermIvQuality::Interpolated);
+        assert_eq!(mid_30.quality, TermIvQuality::Interpolated);
+
+        let v10 = 0.20 * 0.20 * 10.0; // 0.40
+        let v40 = 0.50 * 0.50 * 40.0; // 10.00
+        let expected_v20 = v10 + (10.0 / 30.0) * (v40 - v10); // 3.60 -> iv = sqrt(0.18) = 0.424264
+        let expected_v30 = v10 + (20.0 / 30.0) * (v40 - v10); // 6.80 -> iv = sqrt(6.8/30) = 0.476095
+        let linear_iv_30 = 0.20 + (20.0 / 30.0) * (0.50 - 0.20); // 0.40
+
+        let iv20 = mid_20.iv.unwrap();
+        let iv30 = mid_30.iv.unwrap();
+        assert_eq!(iv20, round_iv((expected_v20 / 20.0_f64).sqrt()));
+        assert_eq!(iv30, round_iv((expected_v30 / 30.0_f64).sqrt()));
+        assert!((iv30 - linear_iv_30).abs() > 0.07);
+        // Verify sigma^2 * T is linear across (10, 20, 30, 40) within rounding tolerance.
+        let obs_v20 = iv20 * iv20 * 20.0;
+        let obs_v30 = iv30 * iv30 * 30.0;
+        assert!(((obs_v20 - v10) - (obs_v30 - obs_v20)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn extrapolation_enforces_calendar_no_arbitrage_on_negative_variance_slope() {
+        // Extreme event spike at 20d: v20 = 0.90^2 * 20 = 16.2, v40 = 0.30^2 * 40 = 3.6.
+        // Raw total-variance slope is negative; clamping slope to 0 keeps total variance >= v40 = 3.6.
+        let points = [(20, 0.90), (40, 0.30)];
+        let extrap_60 = interpolate_term_iv(&points, 60);
+        assert_eq!(extrap_60.quality, TermIvQuality::Extrapolated);
+        let iv60 = extrap_60.iv.unwrap();
+        let expected_iv60 = round_iv((3.6_f64 / 60.0).sqrt());
+        assert_eq!(iv60, expected_iv60);
+        let v40 = 0.30 * 0.30 * 40.0;
+        let v60 = iv60 * iv60 * 60.0;
+        assert!(v60 + 1e-5 >= v40);
+
+        // Positive variance slope extrapolates total variance linearly; flat term structure stays flat.
+        let flat = [(30, 0.25), (60, 0.25)];
+        let flat_90 = interpolate_term_iv(&flat, 90);
+        assert_eq!(flat_90.quality, TermIvQuality::Extrapolated);
+        assert_eq!(flat_90.iv, Some(0.25));
+
+        // Left-side extrapolation (7 <= days < first_dte) is flat at first valid node.
+        let left_14 = interpolate_term_iv(&flat, 14);
+        assert_eq!(left_14.quality, TermIvQuality::Extrapolated);
+        assert_eq!(left_14.iv, Some(0.25));
+    }
+
+    #[test]
+    fn filters_invalid_nodes_deduplicates_first_valid_and_bounds_extrapolation() {
+        let noisy = [
+            (0, 0.25),
+            (-5, 0.30),
+            (20, f64::NAN),
+            (20, 0.0),
+            (20, 10.0),
+            (45, 0.30),
+            (20, 0.20),
+            (20, 0.99), // duplicate DTE after first valid (20, 0.20) must be ignored
+        ];
+        // Exact node at 20 uses first valid (0.20).
+        assert_eq!(
+            interpolate_term_iv(&noisy, 20),
+            TermIvValue { iv: Some(0.20), quality: TermIvQuality::Observed }
+        );
+        // Bounded extrapolation with max_extrapolation_days = 15:
+        // Nearest valid nodes are 20 and 45.
+        // days = 14 -> distance 6 <= 15 -> Extrapolated (flat 0.20).
+        assert_eq!(
+            interpolate_term_iv_bounded(&noisy, 14, 15),
+            TermIvValue { iv: Some(0.20), quality: TermIvQuality::Extrapolated }
+        );
+        // days = 60 -> distance 15 <= 15 -> Extrapolated.
+        let at_bound = interpolate_term_iv_bounded(&noisy, 60, 15);
+        assert_eq!(at_bound.quality, TermIvQuality::Extrapolated);
+        assert!(at_bound.iv.is_some());
+        // days = 61 -> distance 16 > 15 -> Unavailable.
+        assert_eq!(
+            interpolate_term_iv_bounded(&noisy, 61, 15),
+            TermIvValue { iv: None, quality: TermIvQuality::Unavailable }
+        );
+        // Left-side outside bound: nodes = [(30, 0.25)], days = 14 -> distance 16 > 15 -> Unavailable.
+        assert_eq!(
+            interpolate_term_iv_bounded(&[(30, 0.25)], 14, 15),
+            TermIvValue { iv: None, quality: TermIvQuality::Unavailable }
+        );
+        // Exact short-DTE node (< 7) remains Observed, while missing < 7 is Unavailable.
+        assert_eq!(
+            interpolate_term_iv_bounded(&[(5, 0.42)], 5, 15),
+            TermIvValue { iv: Some(0.42), quality: TermIvQuality::Observed }
+        );
+        assert_eq!(
+            interpolate_term_iv_bounded(&[(10, 0.42)], 6, 15),
+            TermIvValue { iv: None, quality: TermIvQuality::Unavailable }
+        );
+        // All invalid points -> Unavailable.
+        assert_eq!(
+            interpolate_term_iv_bounded(&[(0, 0.2), (30, -0.1), (30, 12.0)], 30, 15),
+            TermIvValue { iv: None, quality: TermIvQuality::Unavailable }
+        );
     }
 }
