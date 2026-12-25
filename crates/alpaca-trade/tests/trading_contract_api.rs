@@ -37,7 +37,6 @@ use alpaca_trade::{
         WatchlistSummary,
     },
 };
-use fs2::FileExt;
 use rust_decimal::Decimal;
 
 const TARGET_ENV: &str = "T127_TRADING_TARGET";
@@ -878,7 +877,7 @@ async fn lock_live_paper_account(target: &str) -> Option<File> {
                 .read(true)
                 .write(true)
                 .open(path)?;
-            file.lock_exclusive()?;
+            file.lock()?;
             Ok::<_, std::io::Error>(file)
         })
         .await

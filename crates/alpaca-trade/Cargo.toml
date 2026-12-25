@@ -24,9 +24,8 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-ts-rs = { version = "11.1", features = ["chrono-impl", "serde-json-impl", "serde-compat"] }
+ts-rs = { version = "12.0", features = ["chrono-impl", "serde-json-impl", "serde-compat"] }
 
 [dev-dependencies]
 alpaca-data = { path = "../alpaca-data" }
 alpaca-mock = { path = "../alpaca-mock" }
-fs2 = "0.4"

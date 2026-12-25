@@ -33,9 +33,4 @@ uuid.workspace = true
 
 [dev-dependencies]
 alpaca-http = { package = "alpaca-rest-http", path = "../alpaca-http" }
-dotenvy.workspace = true
-rust_decimal.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-tokio.workspace = true
 tower.workspace = true

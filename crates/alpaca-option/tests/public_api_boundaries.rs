@@ -25,7 +25,7 @@ use alpaca_option::{
     PayoffLegInput,
 };
 use serde_json::json;
-use ts_rs::TS;
+use ts_rs::{Config, TS};
 
 const TEST_RISK_FREE_RATE: f64 = 0.03;
 
@@ -380,39 +380,40 @@ fn canonical_position_serialization_keeps_single_canonical_shape_in_bottom_libra
 
 #[test]
 fn canonical_option_types_keep_generated_ts_shape_in_bottom_library() {
-    let right_export = OptionRight::export_to_string().unwrap();
+    let cfg = Config::from_env();
+    let right_export = OptionRight::export_to_string(&cfg).unwrap();
     assert!(right_export.contains("type OptionRight"));
 
-    let snapshot_export = OptionSnapshot::export_to_string().unwrap();
+    let snapshot_export = OptionSnapshot::export_to_string(&cfg).unwrap();
     assert!(snapshot_export.contains("type OptionSnapshot"));
     assert!(snapshot_export.contains("as_of: string"));
     assert!(snapshot_export.contains("contract: OptionContract"));
     assert!(snapshot_export.contains("quote: OptionQuote"));
     assert!(snapshot_export.contains("implied_volatility: number | null"));
 
-    let position_export = OptionPosition::export_to_string().unwrap();
+    let position_export = OptionPosition::export_to_string(&cfg).unwrap();
     assert!(position_export.contains("type OptionPosition"));
     assert!(position_export.contains("contract: string"));
     assert!(position_export.contains("snapshot: OptionSnapshot"));
     assert!(position_export.contains("avg_cost: string"));
     assert!(position_export.contains("leg_type: string"));
 
-    let contract_export = OptionContract::export_to_string().unwrap();
+    let contract_export = OptionContract::export_to_string(&cfg).unwrap();
     assert!(contract_export.contains("type OptionContract"));
     assert!(contract_export.contains("underlying_symbol: string"));
     assert!(contract_export.contains("expiration_date: string"));
 
-    let quote_export = OptionQuote::export_to_string().unwrap();
+    let quote_export = OptionQuote::export_to_string(&cfg).unwrap();
     assert!(quote_export.contains("type OptionQuote"));
     assert!(quote_export.contains("bid: number | null"));
     assert!(quote_export.contains("mark: number | null"));
 
-    let chain_export = alpaca_option::OptionChain::export_to_string().unwrap();
+    let chain_export = alpaca_option::OptionChain::export_to_string(&cfg).unwrap();
     assert!(chain_export.contains("type OptionChain"));
     assert!(chain_export.contains("underlying_symbol: string"));
     assert!(chain_export.contains("as_of: string"));
 
-    let record_export = OptionChainRecord::export_to_string().unwrap();
+    let record_export = OptionChainRecord::export_to_string(&cfg).unwrap();
     assert!(record_export.contains("type OptionChainRecord"));
     assert!(record_export.contains("occ_symbol: string"));
     assert!(record_export.contains("option_right: OptionRight"));
@@ -466,7 +467,7 @@ fn liquidity_models_stay_in_bottom_library() {
     };
     assert_eq!(payload.options.len(), 1);
 
-    let export = LiquidityData::export_to_string().unwrap();
+    let export = LiquidityData::export_to_string(&Config::from_env()).unwrap();
     assert!(export.contains("type LiquidityData"));
     assert!(export.contains("underlying_symbol: string"));
     assert!(export.contains("as_of: string"));

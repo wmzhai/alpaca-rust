@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## v0.35.13 - 2026-12-25
+
+- Pin the Rust toolchain to `1.101.0` (`rust-toolchain.toml`, workspace `rust-version`, and `github-pages.yml`) and upgrade `ts-rs` to `12.0` (updating `alpaca-option` TypeScript boundary tests to `Config::from_env()`).
+- Replace `fs2` in `alpaca-trade` integration tests with Rust standard library `std::fs::File::lock()`, remove unused dev-dependencies from `alpaca-http` and `alpaca-mock`, and update workspace JavaScript tooling (`pnpm` `12.30.1`, `TypeScript` `7.1.2`, `React` `19.3.1`).
+
 ## v0.35.12 - 2026-12-20
 
 - Upgrade `alpaca_option::iv_window::interpolate_term_iv` from linear-IV interpolation to total-variance (`sigma^2 * T`) linear interpolation with invalid-node filtering, calendar no-arbitrage non-negative variance-slope right extrapolation, and a zero-allocation fast path on sorted inputs; add `interpolate_term_iv_bounded` to cap extrapolation distance while preserving `TermIvQuality` (`Observed`, `Interpolated`, `Extrapolated`, `Unavailable`).

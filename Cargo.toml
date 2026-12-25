@@ -12,9 +12,9 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.35.12"
+version = "0.35.13"
 edition = "2024"
-rust-version = "1.100.1"
+rust-version = "1.101.0"
 authors = ["Weiming Zhai <wmzhai@gmail.com>"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/wmzhai/alpaca-rust"
@@ -33,7 +33,7 @@ serde_json = { version = "1", features = ["arbitrary_precision"] }
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "process", "rt-multi-thread", "sync", "time"] }
 tracing = "0.1"
-ts-rs = { version = "11.1", features = ["serde-compat"] }
+ts-rs = { version = "12.0", features = ["serde-compat"] }
 tower = { version = "0.5", features = ["util"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
