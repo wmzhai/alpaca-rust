@@ -16,6 +16,7 @@ pub struct ResponseMeta {
     attempt_count: u32,
     elapsed: Duration,
     retry_after: Option<Duration>,
+    rate_limit_reset: Option<u64>,
 }
 
 impl ResponseMeta {
@@ -37,6 +38,7 @@ impl ResponseMeta {
             attempt_count,
             elapsed,
             retry_after: parse_retry_after(headers),
+            rate_limit_reset: parse_rate_limit_reset(headers),
         }
     }
 
@@ -79,6 +81,12 @@ impl ResponseMeta {
     pub fn retry_after(&self) -> Option<Duration> {
         self.retry_after
     }
+
+    /// The `X-RateLimit-Reset` value in Unix seconds, when the server sent it.
+    #[must_use]
+    pub fn rate_limit_reset(&self) -> Option<u64> {
+        self.rate_limit_reset
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,6 +98,7 @@ pub struct ErrorMeta {
     attempt_count: u32,
     elapsed: Duration,
     retry_after: Option<Duration>,
+    rate_limit_reset: Option<u64>,
     body_snippet: Option<String>,
 }
 
@@ -104,6 +113,7 @@ impl ErrorMeta {
             attempt_count: meta.attempt_count,
             elapsed: meta.elapsed,
             retry_after: meta.retry_after,
+            rate_limit_reset: meta.rate_limit_reset,
             body_snippet: snippet_body(body.into()),
         }
     }
@@ -141,6 +151,12 @@ impl ErrorMeta {
     #[must_use]
     pub fn retry_after(&self) -> Option<Duration> {
         self.retry_after
+    }
+
+    /// The `X-RateLimit-Reset` value in Unix seconds, when the server sent it.
+    #[must_use]
+    pub fn rate_limit_reset(&self) -> Option<u64> {
+        self.rate_limit_reset
     }
 
     #[must_use]
@@ -197,6 +213,13 @@ fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
         .map(Duration::from_secs)
 }
 
+fn parse_rate_limit_reset(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get("x-ratelimit-reset")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+}
+
 fn snippet_body(body: String) -> Option<String> {
     if body.is_empty() {
         return None;
@@ -208,4 +231,43 @@ fn snippet_body(body: String) -> Option<String> {
     }
 
     Some(snippet)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::header::HeaderValue;
+
+    fn meta_with(headers: &HeaderMap) -> ResponseMeta {
+        ResponseMeta::from_response_parts(
+            None,
+            "https://example.test".to_owned(),
+            StatusCode::TOO_MANY_REQUESTS,
+            headers,
+            &HeaderName::from_static("x-request-id"),
+            1,
+            Duration::ZERO,
+        )
+    }
+
+    #[test]
+    fn rate_limit_reset_is_parsed_and_carried_into_error_meta() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-ratelimit-reset", HeaderValue::from_static("1700000000"));
+
+        let meta = meta_with(&headers);
+        assert_eq!(meta.rate_limit_reset(), Some(1_700_000_000));
+
+        let error = ErrorMeta::from_response_meta(meta, "");
+        assert_eq!(error.rate_limit_reset(), Some(1_700_000_000));
+    }
+
+    #[test]
+    fn rate_limit_reset_is_none_when_absent_or_malformed() {
+        assert_eq!(meta_with(&HeaderMap::new()).rate_limit_reset(), None);
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-ratelimit-reset", HeaderValue::from_static("soon"));
+        assert_eq!(meta_with(&headers).rate_limit_reset(), None);
+    }
 }
