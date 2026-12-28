@@ -18,6 +18,40 @@ pub(crate) fn catalog() -> Vec<Asset> {
     ]
 }
 
+pub(crate) fn equity_asset_with_rules(
+    id: &str,
+    symbol: &str,
+    fractionable: bool,
+    fractional_eh_enabled: bool,
+) -> Asset {
+    let mut attributes = vec![AssetAttribute::HasOptions, AssetAttribute::OvernightTradable];
+    if fractionable && fractional_eh_enabled {
+        attributes.push(AssetAttribute::FractionalEhEnabled);
+    }
+    Asset {
+        id: id.to_owned(),
+        class: AssetClass::UsEquity,
+        exchange: Exchange::Nasdaq,
+        symbol: symbol.to_owned(),
+        name: format!("{symbol} Common Stock"),
+        status: AssetStatus::Active,
+        tradable: true,
+        marginable: true,
+        shortable: true,
+        easy_to_borrow: true,
+        borrow_status: Some(BorrowStatus::EasyToBorrow),
+        fractionable,
+        cusip: None,
+        maintenance_margin_requirement: Some(Decimal::new(30, 0)),
+        margin_requirement_long: Some(Decimal::new(30, 0)),
+        margin_requirement_short: Some(Decimal::new(30, 0)),
+        attributes: Some(attributes),
+        min_order_size: None,
+        min_trade_increment: None,
+        price_increment: None,
+    }
+}
+
 fn equity_asset(id: &str, symbol: &str, name: &str) -> Asset {
     Asset {
         id: id.to_owned(),

@@ -163,9 +163,12 @@ impl CreateRequest {
 
         if self.order_class == Some(OrderClass::Mleg) {
             validate_mleg_legs(self.legs.as_deref())?;
-            if self.qty.is_none() {
+            let qty = self.qty.ok_or_else(|| {
+                Error::InvalidRequest("qty is required when order_class is mleg".to_owned())
+            })?;
+            if !qty.fract().is_zero() {
                 return Err(Error::InvalidRequest(
-                    "qty is required when order_class is mleg".to_owned(),
+                    "qty must be integer for options trading".to_owned(),
                 ));
             }
             if !matches!(order_type, OrderType::Market | OrderType::Limit)
@@ -215,19 +218,53 @@ impl CreateRequest {
         }
         if let Some(qty) = self.qty {
             validate_positive_decimal("qty", qty, 9)?;
-            if !qty.fract().is_zero() && time_in_force != TimeInForce::Day {
-                return Err(Error::InvalidRequest(
-                    "fractional qty requires time_in_force=day".to_owned(),
-                ));
+            if !qty.fract().is_zero() {
+                if self
+                    .order_class
+                    .is_some_and(|class| class != OrderClass::Simple)
+                {
+                    return Err(Error::InvalidRequest(
+                        "fractional orders must have order_class=simple".to_owned(),
+                    ));
+                }
+                if !matches!(
+                    order_type,
+                    OrderType::Market | OrderType::Limit | OrderType::Stop | OrderType::StopLimit
+                ) {
+                    return Err(Error::InvalidRequest(
+                        "fractional orders must be market, limit, stop, or stop_limit orders"
+                            .to_owned(),
+                    ));
+                }
+                if time_in_force != TimeInForce::Day {
+                    return Err(Error::InvalidRequest(
+                        "fractional qty requires time_in_force=day".to_owned(),
+                    ));
+                }
             }
         }
         if let Some(notional) = self.notional {
-            validate_positive_decimal("notional", notional, 9)?;
-            if order_type != OrderType::Market
-                || !matches!(time_in_force, TimeInForce::Day | TimeInForce::Gtc)
+            validate_positive_decimal("notional", notional, 2)?;
+            if notional < Decimal::ONE {
+                return Err(Error::InvalidRequest(
+                    "notional amount must be >= 1.00".to_owned(),
+                ));
+            }
+            if self
+                .order_class
+                .is_some_and(|class| class != OrderClass::Simple)
             {
                 return Err(Error::InvalidRequest(
-                    "notional requires type=market and time_in_force=day, or gtc for IPO indications"
+                    "notional orders must have order_class=simple".to_owned(),
+                ));
+            }
+            if !matches!(
+                order_type,
+                OrderType::Market | OrderType::Limit | OrderType::Stop | OrderType::StopLimit
+            ) || !matches!(time_in_force, TimeInForce::Day | TimeInForce::Gtc)
+            {
+                return Err(Error::InvalidRequest(
+                    "notional requires type=market|limit|stop|stop_limit and time_in_force=day, or gtc for IPO indications"
                         .to_owned(),
                 ));
             }
@@ -526,7 +563,7 @@ fn validate_positive_decimal(name: &str, value: Decimal, max_scale: u32) -> Resu
             "{name} must be greater than 0"
         )));
     }
-    if value.scale() > max_scale {
+    if value.normalize().scale() > max_scale {
         return Err(Error::InvalidRequest(format!(
             "{name} must have at most {max_scale} decimal places"
         )));

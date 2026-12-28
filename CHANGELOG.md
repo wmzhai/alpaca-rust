@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## v0.35.14 - 2026-12-28
+
+- Add fractional equity order support in `alpaca-trade`: change `SubmitOrderRequest::Simple.qty`, `SubmitOrderRequest::simple`, and `CreateRequest::simple` from `i32` to `Decimal`; force cancel-and-recreate transitions in `is_replace_compatible` when fractional quantities or `extended_hours` flags differ; tighten `CreateRequest::validate` for fractional/notional/MLEG order shapes; stop `WaitFor::Filled` early on failed-terminal statuses; add `AssetAttribute::HasOptionsExtendedHours` and `#[serde(other)] Unknown` for forward-compatible asset deserialization; and add a live Paper API fractional equity lifecycle contract test.
+- Align `alpaca-mock` fractional and notional order behavior with official Alpaca Trading API rules: enforce account `fractional_trading`, per-symbol `MockAssetRules` (`fractionable` and `fractional_eh_enabled`, configurable via `with_asset_rules` and `POST /admin/assets/{symbol}`), option/MLEG integer quantity checks, fractional buy `$1.00` minimum cost basis, prohibition of fractional short selling, `qty_available` reservation across open closing orders, 9-decimal notional fill calculation, and official `PATCH /v2/orders/{id}` restrictions on fractional/notional orders; add integration coverage in `crates/alpaca-mock/tests/fractional_orders.rs`.
+
 ## v0.35.13 - 2026-12-25
 
 - Pin the Rust toolchain to `1.101.0` (`rust-toolchain.toml`, workspace `rust-version`, and `github-pages.yml`) and upgrade `ts-rs` to `12.0` (updating `alpaca-option` TypeScript boundary tests to `Config::from_env()`).

@@ -203,7 +203,7 @@ async fn transition_retry_recovers_one_stable_client_order_and_effective_predece
     let stable_client_order_id = "transition-retry-successor";
     let request = SubmitOrderRequest::simple(
         DEFAULT_STOCK_SYMBOL,
-        1,
+        Decimal::ONE,
         OrderSide::Buy,
         SubmitOrderStyle::Limit {
             limit_price: Decimal::new(110, 2),

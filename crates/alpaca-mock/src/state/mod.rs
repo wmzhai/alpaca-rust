@@ -68,7 +68,30 @@ struct SharedState {
     rejected_replacement_races: RwLock<HashMap<(String, String), OrderStatus>>,
     market_data_bridge: Option<LiveMarketDataBridge>,
     market_data_overrides: RwLock<HashMap<String, InstrumentSnapshot>>,
+    asset_rules: RwLock<HashMap<String, MockAssetRules>>,
     position_redis: Option<PositionRedis>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MockAssetRules {
+    pub fractionable: bool,
+    pub fractional_eh_enabled: bool,
+}
+
+impl Default for MockAssetRules {
+    fn default() -> Self {
+        Self {
+            fractionable: true,
+            fractional_eh_enabled: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetRulesResponse {
+    pub symbol: String,
+    pub fractionable: bool,
+    pub fractional_eh_enabled: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -90,6 +113,7 @@ pub(crate) struct VirtualAccountState {
 struct StoredOrder {
     order: Order,
     request_side: OrderSide,
+    estimated_qty: Option<Decimal>,
 }
 
 #[derive(Debug, Clone)]
@@ -286,6 +310,7 @@ impl MockServerState {
                 rejected_replacement_races: RwLock::new(HashMap::new()),
                 market_data_bridge: None,
                 market_data_overrides: RwLock::new(HashMap::new()),
+                asset_rules: RwLock::new(HashMap::new()),
                 position_redis: None,
             }),
         }
@@ -420,6 +445,85 @@ impl MockServerState {
             .expect("market data overrides lock should not poison")
             .insert(symbol.to_owned(), snapshot);
         self
+    }
+
+    #[must_use]
+    pub fn with_asset_rules(mut self, symbol: &str, rules: MockAssetRules) -> Self {
+        let symbol = display_stock_symbol(symbol);
+        if !symbol.is_empty() {
+            Arc::get_mut(&mut self.inner)
+                .expect("mock state should be uniquely owned during configuration")
+                .asset_rules
+                .get_mut()
+                .expect("asset rules lock should not poison")
+                .insert(symbol, rules);
+        }
+        self
+    }
+
+    pub fn set_asset_rules(
+        &self,
+        symbol: &str,
+        rules: MockAssetRules,
+    ) -> Result<AssetRulesResponse, MockStateError> {
+        let symbol = display_stock_symbol(symbol);
+        if symbol.is_empty() {
+            return Err(MockStateError::Conflict(
+                "asset symbol must not be empty".to_owned(),
+            ));
+        }
+
+        self.inner
+            .asset_rules
+            .write()
+            .expect("asset rules lock should not poison")
+            .insert(symbol.clone(), rules);
+        Ok(AssetRulesResponse {
+            symbol,
+            fractionable: rules.fractionable,
+            fractional_eh_enabled: rules.fractional_eh_enabled,
+        })
+    }
+
+    #[must_use]
+    pub fn asset_rules_for(&self, symbol: &str) -> MockAssetRules {
+        let symbol = display_stock_symbol(symbol);
+        self.inner
+            .asset_rules
+            .read()
+            .expect("asset rules lock should not poison")
+            .get(&symbol)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    #[must_use]
+    pub fn mock_asset_override(&self, symbol_or_asset_id: &str) -> Option<Asset> {
+        let key = display_stock_symbol(symbol_or_asset_id);
+        let rules = self
+            .inner
+            .asset_rules
+            .read()
+            .expect("asset rules lock should not poison");
+        if let Some(&override_rules) = rules.get(&key) {
+            return Some(assets::equity_asset_with_rules(
+                &mock_asset_id(&key),
+                &key,
+                override_rules.fractionable,
+                override_rules.fractional_eh_enabled,
+            ));
+        }
+        rules.iter().find_map(|(symbol, &override_rules)| {
+            let id = mock_asset_id(symbol);
+            (id == symbol_or_asset_id).then(|| {
+                assets::equity_asset_with_rules(
+                    &id,
+                    symbol,
+                    override_rules.fractionable,
+                    override_rules.fractional_eh_enabled,
+                )
+            })
+        })
     }
 
     #[must_use]
@@ -686,11 +790,23 @@ impl MockServerState {
         let order_class = input.order_class.clone().unwrap_or(OrderClass::Simple);
         let order_type = input.order_type.clone().unwrap_or(OrderType::Market);
         let time_in_force = input.time_in_force.clone().unwrap_or(TimeInForce::Day);
+        let extended_hours = input.extended_hours.unwrap_or(false);
         validate_limit_price_for_order_class(&order_class, input.limit_price)?;
         let requested_symbol = input
             .symbol
             .clone()
             .unwrap_or_else(|| DEFAULT_STOCK_SYMBOL.to_owned());
+        let is_option = order_class == OrderClass::Mleg
+            || parse_option_symbol(&requested_symbol).is_some();
+        validate_create_order_fractional_rules(
+            is_option,
+            &order_class,
+            &order_type,
+            &time_in_force,
+            extended_hours,
+            input.qty,
+            input.notional,
+        )?;
         let requested_legs = input.legs.clone();
         let requested_position_intent = input.position_intent.clone();
         let requested_take_profit = input.take_profit.clone();
@@ -705,6 +821,19 @@ impl MockServerState {
                 input.legs.as_deref(),
             )
             .await?;
+        let is_option = is_option
+            || market_quotes
+                .get(&requested_symbol)
+                .is_some_and(|snapshot| snapshot.asset_class == "us_option");
+        validate_create_order_fractional_rules(
+            is_option,
+            &order_class,
+            &order_type,
+            &time_in_force,
+            extended_hours,
+            input.qty,
+            input.notional,
+        )?;
         let request_side = if order_class == OrderClass::Mleg {
             infer_request_side(
                 input.side.clone(),
@@ -721,8 +850,8 @@ impl MockServerState {
             }
             side
         };
-        let qty = if order_class == OrderClass::Mleg {
-            normalize_qty(input.qty, None, Decimal::ONE)?
+        let (qty, reference_px, estimated_notional_qty) = if order_class == OrderClass::Mleg {
+            (normalize_qty(input.qty, None, Decimal::ONE)?, Decimal::ONE, None)
         } else {
             let snapshot = market_quotes.get(&requested_symbol).ok_or_else(|| {
                 MockStateError::MarketDataUnavailable(format!(
@@ -730,8 +859,48 @@ impl MockServerState {
                 ))
             })?;
             let reference_price = reference_price(&request_side, snapshot);
-            normalize_qty(input.qty, input.notional, reference_price)?
+            let qty_price = if input.notional.is_some()
+                && request_side == OrderSide::Sell
+                && order_type == OrderType::Limit
+            {
+                input.limit_price.unwrap_or(reference_price)
+            } else {
+                reference_price
+            };
+            let normalized = normalize_qty(input.qty, input.notional, qty_price)?;
+            (
+                normalized,
+                reference_price,
+                input.notional.map(|_| normalized),
+            )
         };
+        let is_fractional_qty = input.qty.is_some_and(|q| !q.fract().is_zero());
+        let is_notional = input.notional.is_some();
+        let is_fractional_order = is_fractional_qty || is_notional;
+        let normalized_notional = input.notional.map(|value| value.normalize());
+
+        if !is_option && is_fractional_order {
+            let rules = self.asset_rules_for(&requested_symbol);
+            let display_symbol = display_stock_symbol(&requested_symbol);
+            if !rules.fractionable {
+                return Err(MockStateError::Forbidden(format!(
+                    "asset \"{display_symbol}\" is not fractionable"
+                )));
+            }
+            if extended_hours && !rules.fractional_eh_enabled {
+                return Err(MockStateError::Forbidden(format!(
+                    "asset \"{display_symbol}\" is not enabled for fractional trading during extended hours"
+                )));
+            }
+            if is_fractional_qty
+                && request_side == OrderSide::Buy
+                && qty * reference_px < Decimal::ONE
+            {
+                return Err(MockStateError::Forbidden(
+                    "cost basis must be >= minimal amount of order 1".to_owned(),
+                ));
+            }
+        }
 
         let mut accounts = self
             .inner
@@ -741,6 +910,26 @@ impl MockServerState {
         let account = accounts
             .entry(api_key.to_owned())
             .or_insert_with(|| VirtualAccountState::new(api_key));
+
+        if !is_option {
+            if is_fractional_order
+                && account.account_configurations.fractional_trading == Some(false)
+            {
+                return Err(MockStateError::Forbidden(
+                    "fractional trading is disabled for this account".to_owned(),
+                ));
+            }
+            if request_side == OrderSide::Sell {
+                validate_equity_sell_availability(
+                    account,
+                    &requested_symbol,
+                    qty,
+                    is_fractional_order,
+                    None,
+                )?;
+            }
+        }
+
         let client_order_id = input.client_order_id.unwrap_or_else(|| {
             format!(
                 "mock-client-order-{}-{}",
@@ -791,8 +980,8 @@ impl MockServerState {
                     .asset_class
                     .clone()
             },
-            notional: input.notional,
-            qty: input.notional.is_none().then_some(qty),
+            notional: normalized_notional,
+            qty: normalized_notional.is_none().then_some(qty),
             filled_qty: Decimal::ZERO,
             filled_avg_price: None,
             order_class: order_class.clone(),
@@ -812,7 +1001,7 @@ impl MockServerState {
             limit_price: input.limit_price,
             stop_price: input.stop_price,
             status: OrderStatus::New,
-            extended_hours: input.extended_hours.unwrap_or(false),
+            extended_hours,
             legs: build_order_legs(
                 &order_class,
                 qty,
@@ -849,6 +1038,7 @@ impl MockServerState {
             StoredOrder {
                 order: order.clone(),
                 request_side: request_side.clone(),
+                estimated_qty: estimated_notional_qty,
             },
         );
         record_create_effects(self, api_key, account, &order, &request_side, &market_quotes);
@@ -1236,6 +1426,16 @@ impl MockServerState {
             )));
         }
 
+        let replacement_time_in_force = input
+            .time_in_force
+            .clone()
+            .unwrap_or_else(|| current.order.time_in_force.clone());
+        validate_replace_order_fractional_rules(
+            &current.order,
+            &input,
+            &replacement_time_in_force,
+        )?;
+
         let leg_requests = current
             .order
             .legs
@@ -1265,10 +1465,6 @@ impl MockServerState {
             .client_order_id
             .clone()
             .unwrap_or_else(|| current.order.client_order_id.clone());
-        let replacement_time_in_force = input
-            .time_in_force
-            .clone()
-            .unwrap_or_else(|| current.order.time_in_force.clone());
         let qty = if current.order.order_class == OrderClass::Mleg {
             normalize_qty(replacement_qty, None, Decimal::ONE)?
         } else {
@@ -1293,6 +1489,20 @@ impl MockServerState {
         let account = accounts
             .entry(api_key.to_owned())
             .or_insert_with(|| VirtualAccountState::new(api_key));
+
+        if current.order.asset_class == "us_equity"
+            && current.order.order_class == OrderClass::Simple
+            && request_side == OrderSide::Sell
+        {
+            let is_fractional_order = current.order.notional.is_some() || !qty.fract().is_zero();
+            validate_equity_sell_availability(
+                account,
+                &current.order.symbol,
+                qty,
+                is_fractional_order,
+                Some(&current.order.id),
+            )?;
+        }
 
         if replacement_client_order_id != current.order.client_order_id
             && account
@@ -1325,7 +1535,7 @@ impl MockServerState {
             symbol: current.order.symbol.clone(),
             asset_class: current.order.asset_class.clone(),
             notional: current.order.notional,
-            qty: Some(qty),
+            qty: current.order.notional.is_none().then_some(qty),
             filled_qty: Decimal::ZERO,
             filled_avg_price: None,
             order_class: current.order.order_class.clone(),
@@ -1402,6 +1612,7 @@ impl MockServerState {
             StoredOrder {
                 order: replacement.clone(),
                 request_side: request_side.clone(),
+                estimated_qty: current.estimated_qty,
             },
         );
 
@@ -1530,16 +1741,32 @@ impl MockServerState {
                 .expect("accounts lock should not poison");
             accounts
                 .get(api_key)
-                .map(|account| account.positions.list_open_positions())
+                .map(|account| {
+                    account
+                        .positions
+                        .list_open_positions()
+                        .into_iter()
+                        .map(|position| {
+                            let held = account.held_qty_for_closing_position(
+                                &position.instrument_identity.symbol,
+                                &position.instrument_identity.asset_class,
+                                position.net_qty,
+                                None,
+                            );
+                            (position, held)
+                        })
+                        .collect::<Vec<_>>()
+                })
                 .unwrap_or_default()
         };
 
         let mut projected = open_positions
             .into_iter()
-            .map(|position| {
-                public_position_from_projection(positions::project_position_without_market(
-                    &position,
-                ))
+            .map(|(position, held)| {
+                let mut projection = positions::project_position_without_market(&position);
+                projection.qty_available =
+                    (projection.qty.abs() - held).max(Decimal::ZERO).normalize();
+                public_position_from_projection(projection)
             })
             .collect::<Vec<_>>();
         projected.sort_by(|left, right| left.symbol.cmp(&right.symbol));
@@ -1552,7 +1779,7 @@ impl MockServerState {
         api_key: &str,
         symbol_or_asset_id: &str,
     ) -> Result<Position, MockStateError> {
-        let position = {
+        let (position, held) = {
             let accounts = self
                 .inner
                 .accounts
@@ -1561,12 +1788,19 @@ impl MockServerState {
             let account = accounts.get(api_key).ok_or_else(|| {
                 MockStateError::NotFound(format!("position {symbol_or_asset_id} was not found"))
             })?;
-            account
+            let position = account
                 .positions
                 .find_open_position(symbol_or_asset_id)
                 .ok_or_else(|| {
                     MockStateError::NotFound(format!("position {symbol_or_asset_id} was not found"))
-                })?
+                })?;
+            let held = account.held_qty_for_closing_position(
+                &position.instrument_identity.symbol,
+                &position.instrument_identity.asset_class,
+                position.net_qty,
+                None,
+            );
+            (position, held)
         };
         let snapshot = if let Some(snapshot) = position.market_snapshot.clone() {
             snapshot
@@ -1575,9 +1809,9 @@ impl MockServerState {
                 .await?
         };
 
-        Ok(public_position_from_projection(project_position(
-            &position, &snapshot,
-        )))
+        let mut projection = project_position(&position, &snapshot);
+        projection.qty_available = (projection.qty.abs() - held).max(Decimal::ZERO).normalize();
+        Ok(public_position_from_projection(projection))
     }
 
     pub async fn close_position(
@@ -1625,6 +1859,18 @@ impl MockServerState {
         let account = accounts
             .entry(api_key.to_owned())
             .or_insert_with(|| VirtualAccountState::new(api_key));
+        let held = account.held_qty_for_closing_position(
+            &position.instrument_identity.symbol,
+            &position.instrument_identity.asset_class,
+            position.net_qty,
+            None,
+        );
+        let available = (position.net_qty.abs() - held).max(Decimal::ZERO).normalize();
+        if close_qty > available {
+            return Err(MockStateError::Forbidden(format!(
+                "insufficient qty available for order (requested: {close_qty}, available: {available})"
+            )));
+        }
         let order = Order {
             id: new_order_id(),
             client_order_id: format!("mock-position-close-{}", now_millis()),
@@ -1674,6 +1920,7 @@ impl MockServerState {
             StoredOrder {
                 order: order.clone(),
                 request_side: request_side.clone(),
+                estimated_qty: None,
             },
         );
         let market_quotes = HashMap::from([(
@@ -1873,6 +2120,11 @@ impl MockServerState {
             .expect("market data overrides lock should not poison")
             .clear();
         self.inner
+            .asset_rules
+            .write()
+            .expect("asset rules lock should not poison")
+            .clear();
+        self.inner
             .rejected_replacement_races
             .write()
             .expect("replacement race lock should not poison")
@@ -1995,6 +2247,7 @@ impl MockServerState {
             StoredOrder {
                 order,
                 request_side: OrderSide::Buy,
+                estimated_qty: None,
             },
         );
         drop(accounts);
@@ -2157,6 +2410,7 @@ impl MockServerState {
             StoredOrder {
                 order: replacement.clone(),
                 request_side: OrderSide::Buy,
+                estimated_qty: None,
             },
         );
 
@@ -2448,6 +2702,49 @@ impl VirtualAccountState {
         self.sequence_clock += 1;
         self.sequence_clock
     }
+
+    fn held_qty_for_closing_position(
+        &self,
+        symbol: &str,
+        asset_class: &str,
+        net_qty: Decimal,
+        exclude_order_id: Option<&str>,
+    ) -> Decimal {
+        let closing_side = if net_qty > Decimal::ZERO {
+            OrderSide::Sell
+        } else if net_qty < Decimal::ZERO {
+            OrderSide::Buy
+        } else {
+            return Decimal::ZERO;
+        };
+        let canonical = canonical_instrument_symbol(symbol, asset_class);
+        self.orders
+            .values()
+            .filter(|stored| {
+                let order = &stored.order;
+                if exclude_order_id.is_some_and(|excluded| excluded == order.id)
+                    || is_terminal_status(&order.status)
+                    || order.order_class != OrderClass::Simple
+                    || order.asset_class != asset_class
+                    || stored.request_side != closing_side
+                {
+                    return false;
+                }
+                order.symbol.eq_ignore_ascii_case(symbol)
+                    || canonical.is_some()
+                        && canonical_instrument_symbol(&order.symbol, &order.asset_class)
+                            == canonical
+            })
+            .map(|stored| {
+                if let Some(qty) = stored.order.qty {
+                    (qty - stored.order.filled_qty).max(Decimal::ZERO)
+                } else {
+                    stored.estimated_qty.unwrap_or(Decimal::ZERO)
+                }
+            })
+            .sum::<Decimal>()
+            .normalize()
+    }
 }
 
 impl InjectedHttpFault {
@@ -2504,15 +2801,232 @@ pub struct ImportedAccount {
     pub multiplier: Decimal,
 }
 
+fn validate_create_order_fractional_rules(
+    is_option: bool,
+    order_class: &OrderClass,
+    order_type: &OrderType,
+    time_in_force: &TimeInForce,
+    extended_hours: bool,
+    qty: Option<Decimal>,
+    notional: Option<Decimal>,
+) -> Result<(), MockStateError> {
+    if qty.is_some() && notional.is_some() {
+        return Err(MockStateError::Conflict(
+            "qty and notional are mutually exclusive".to_owned(),
+        ));
+    }
+    if let Some(raw_qty) = qty {
+        if raw_qty <= Decimal::ZERO {
+            return Err(MockStateError::Conflict(
+                "order quantity must be greater than 0".to_owned(),
+            ));
+        }
+        if raw_qty.normalize().scale() > 9 {
+            return Err(MockStateError::Conflict(
+                "qty must have at most 9 decimal places".to_owned(),
+            ));
+        }
+        if !raw_qty.fract().is_zero() {
+            if is_option {
+                return Err(MockStateError::Conflict(
+                    "qty must be integer for options trading".to_owned(),
+                ));
+            }
+            if *order_class != OrderClass::Simple {
+                return Err(MockStateError::Conflict(
+                    "fractional orders must have order_class=simple".to_owned(),
+                ));
+            }
+            if !matches!(
+                order_type,
+                OrderType::Market | OrderType::Limit | OrderType::Stop | OrderType::StopLimit
+            ) {
+                return Err(MockStateError::Conflict(
+                    "fractional orders must be market, limit, stop, or stop_limit orders"
+                        .to_owned(),
+                ));
+            }
+            if *time_in_force != TimeInForce::Day {
+                return Err(MockStateError::Conflict(
+                    "fractional orders must be DAY orders".to_owned(),
+                ));
+            }
+        }
+    }
+    if let Some(raw_notional) = notional {
+        if is_option {
+            return Err(MockStateError::Conflict(
+                "notional orders are not supported for options trading".to_owned(),
+            ));
+        }
+        if raw_notional < Decimal::ONE {
+            return Err(MockStateError::Conflict(
+                "notional amount must be >= 1.00".to_owned(),
+            ));
+        }
+        if raw_notional.normalize().scale() > 2 {
+            return Err(MockStateError::Conflict(
+                "notional value must be limited to 2 decimal places".to_owned(),
+            ));
+        }
+        if *order_class != OrderClass::Simple {
+            return Err(MockStateError::Conflict(
+                "notional orders must have order_class=simple".to_owned(),
+            ));
+        }
+        if !matches!(
+            order_type,
+            OrderType::Market | OrderType::Limit | OrderType::Stop | OrderType::StopLimit
+        ) {
+            return Err(MockStateError::Conflict(
+                "notional orders must be market, limit, stop, or stop_limit orders".to_owned(),
+            ));
+        }
+        if *time_in_force != TimeInForce::Day {
+            return Err(MockStateError::Conflict(
+                "notional orders must be DAY orders".to_owned(),
+            ));
+        }
+    }
+    if extended_hours
+        && (*order_type != OrderType::Limit
+            || !matches!(time_in_force, TimeInForce::Day | TimeInForce::Gtc))
+    {
+        return Err(MockStateError::Conflict(
+            "extended hours order must be DAY or GTC limit orders".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_replace_order_fractional_rules(
+    current: &Order,
+    input: &ReplaceOrderInput,
+    replacement_time_in_force: &TimeInForce,
+) -> Result<(), MockStateError> {
+    let current_is_notional = current.notional.is_some();
+    let current_is_fractional_qty = current.qty.is_some_and(|qty| !qty.fract().is_zero());
+
+    if let Some(new_qty) = input.qty {
+        if new_qty <= Decimal::ZERO {
+            return Err(MockStateError::Conflict(
+                "order quantity must be greater than 0".to_owned(),
+            ));
+        }
+        if !new_qty.fract().is_zero() {
+            return Err(MockStateError::Conflict(
+                "qty must be an integer".to_owned(),
+            ));
+        }
+        if current_is_fractional_qty {
+            return Err(MockStateError::Conflict(
+                "cannot replace qty in fractional order".to_owned(),
+            ));
+        }
+        if current_is_notional {
+            return Err(MockStateError::Conflict(
+                "cannot replace qty in notional order".to_owned(),
+            ));
+        }
+    }
+
+    if current_is_notional {
+        if input.limit_price.is_some() {
+            return Err(MockStateError::Conflict(
+                "cannot replace limit_price in notional limit order".to_owned(),
+            ));
+        }
+        if input.stop_price.is_some()
+            || input.trail.is_some()
+            || input
+                .time_in_force
+                .is_some_and(|tif| tif != current.time_in_force)
+        {
+            return Err(MockStateError::Conflict(
+                "cannot replace notional order".to_owned(),
+            ));
+        }
+        return Err(MockStateError::Conflict(
+            "order parameters are not changed".to_owned(),
+        ));
+    }
+
+    if current_is_fractional_qty && *replacement_time_in_force != TimeInForce::Day {
+        return Err(MockStateError::Conflict(
+            "fractional orders must be DAY orders".to_owned(),
+        ));
+    }
+
+    Ok(())
+}
+
+fn validate_equity_sell_availability(
+    account: &VirtualAccountState,
+    symbol: &str,
+    qty: Decimal,
+    is_fractional_order: bool,
+    exclude_order_id: Option<&str>,
+) -> Result<(), MockStateError> {
+    let existing_qty = account
+        .positions
+        .find_open_position(symbol)
+        .map(|position| position.net_qty)
+        .unwrap_or(Decimal::ZERO);
+
+    if is_fractional_order {
+        if existing_qty <= Decimal::ZERO {
+            return Err(MockStateError::Conflict(
+                "fractional orders cannot be sold short".to_owned(),
+            ));
+        }
+        let held = account.held_qty_for_closing_position(
+            symbol,
+            "us_equity",
+            existing_qty,
+            exclude_order_id,
+        );
+        let available = (existing_qty - held).max(Decimal::ZERO).normalize();
+        let requested = qty.normalize();
+        if requested > available {
+            return Err(MockStateError::Forbidden(format!(
+                "insufficient qty available for order (requested: {requested}, available: {available})"
+            )));
+        }
+        return Ok(());
+    }
+
+    if existing_qty > Decimal::ZERO {
+        let held = account.held_qty_for_closing_position(
+            symbol,
+            "us_equity",
+            existing_qty,
+            exclude_order_id,
+        );
+        let available = (existing_qty - held).max(Decimal::ZERO).normalize();
+        let requested = qty.normalize();
+        if requested > available {
+            return Err(MockStateError::Forbidden(format!(
+                "insufficient qty available for order (requested: {requested}, available: {available})"
+            )));
+        }
+    } else if account.account_configurations.no_shorting == Some(true) {
+        return Err(MockStateError::Forbidden(
+            "account is not allowed to short".to_owned(),
+        ));
+    }
+
+    Ok(())
+}
+
 fn normalize_qty(
     qty: Option<Decimal>,
     notional: Option<Decimal>,
     price: Decimal,
 ) -> Result<Decimal, MockStateError> {
     let qty = match qty {
-        Some(qty) => qty,
+        Some(qty) => qty.normalize(),
         None => match notional {
-            Some(notional) => (notional / price).round_dp(8),
+            Some(notional) => (notional / price).round_dp(9).normalize(),
             None => Decimal::ONE,
         },
     };
@@ -2554,13 +3068,21 @@ fn resolve_close_qty(
     let available = position.net_qty.abs();
     let qty = if let Some(qty) = input.qty {
         validate_close_amount("qty", qty, None)?;
-        qty
+        qty.normalize()
     } else if let Some(percentage) = input.percentage {
         validate_close_amount("percentage", percentage, Some(Decimal::new(100, 0)))?;
-        (available * percentage / Decimal::new(100, 0)).round_dp(9)
+        (available * percentage / Decimal::new(100, 0))
+            .round_dp(9)
+            .normalize()
     } else {
-        available
+        available.normalize()
     };
+
+    if position.instrument_identity.asset_class == "us_option" && !qty.fract().is_zero() {
+        return Err(MockStateError::Conflict(
+            "qty must be integer for options trading".to_owned(),
+        ));
+    }
 
     if qty > available {
         return Err(MockStateError::Conflict(format!(
@@ -2586,7 +3108,7 @@ fn validate_close_amount(
             "{name} must be at most 100"
         )));
     }
-    if value.scale() > 9 {
+    if value.normalize().scale() > 9 {
         return Err(MockStateError::Conflict(format!(
             "{name} must have at most 9 decimal places"
         )));
@@ -2895,6 +3417,7 @@ impl VirtualAccountState {
             StoredOrder {
                 order,
                 request_side,
+                estimated_qty: None,
             },
         );
         Ok(replaced)

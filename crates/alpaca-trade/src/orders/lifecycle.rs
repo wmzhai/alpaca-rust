@@ -24,7 +24,7 @@ impl WaitFor {
     fn matches(self, status: OrderStatus) -> bool {
         match self {
             Self::Stable => status.is_stable(),
-            Self::Filled => status == OrderStatus::Filled,
+            Self::Filled => status == OrderStatus::Filled || status.is_failed_terminal(),
             Self::Canceled => status.is_cancel_complete(),
             Self::Exact(expected) => status == expected,
         }

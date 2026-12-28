@@ -123,6 +123,7 @@ pub fn build_app_with_state(state: MockServerState) -> Router {
         .route("/admin/state", get(handlers::admin_state))
         .route("/admin/reset", post(handlers::admin_reset))
         .route("/admin/faults/http", post(handlers::admin_set_http_fault))
+        .route("/admin/assets/{symbol}", post(handlers::admin_set_asset_rules))
         .route(
             "/admin/market-data/stocks/{symbol}",
             post(handlers::admin_set_runtime_stock_price),

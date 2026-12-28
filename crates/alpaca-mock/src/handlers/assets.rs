@@ -2,21 +2,27 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use axum::{
+    Json,
     body::Body,
-    extract::{Path, RawQuery},
+    extract::{Path, RawQuery, State},
     http::{HeaderMap, StatusCode, header},
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use reqwest::Url;
 
 use crate::auth::{MockHttpError, extract_auth};
+use crate::state::MockServerState;
 
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(90);
 
 pub(crate) async fn assets_get(
+    State(state): State<MockServerState>,
     headers: HeaderMap,
     Path(symbol_or_asset_id): Path<String>,
 ) -> Result<Response, MockHttpError> {
+    if let Some(asset) = state.mock_asset_override(&symbol_or_asset_id) {
+        return Ok(Json(asset).into_response());
+    }
     proxy_official_assets(&headers, &asset_path(&symbol_or_asset_id)?, None).await
 }
 

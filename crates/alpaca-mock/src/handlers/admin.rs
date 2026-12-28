@@ -9,8 +9,9 @@ use alpaca_trade::orders::{OrderSide, OrderStatus};
 
 use crate::auth::MockHttpError;
 use crate::state::{
-    AdminStateResponse, ImportOrdersResponse, ImportedAccount, ImportedLimitOrder, ImportedPosition, InjectedHttpFault,
-    MockServerState, RejectedReplacementRaceFixture, RuntimeStockPriceResponse,
+    AdminStateResponse, AssetRulesResponse, ImportOrdersResponse, ImportedAccount,
+    ImportedLimitOrder, ImportedPosition, InjectedHttpFault, MockAssetRules, MockServerState,
+    RejectedReplacementRaceFixture, RuntimeStockPriceResponse,
 };
 
 #[derive(Debug, Deserialize)]
@@ -53,6 +54,35 @@ pub(crate) async fn admin_set_http_fault(
         .map_err(MockHttpError::bad_request)?;
     state.set_http_fault(fault);
     Ok(Json(state.admin_state()))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SetAssetRulesRequest {
+    #[serde(default = "default_true")]
+    pub fractionable: bool,
+    #[serde(default = "default_true")]
+    pub fractional_eh_enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+pub(crate) async fn admin_set_asset_rules(
+    State(state): State<MockServerState>,
+    Path(symbol): Path<String>,
+    Json(request): Json<SetAssetRulesRequest>,
+) -> Result<Json<AssetRulesResponse>, MockHttpError> {
+    state
+        .set_asset_rules(
+            &symbol,
+            MockAssetRules {
+                fractionable: request.fractionable,
+                fractional_eh_enabled: request.fractional_eh_enabled,
+            },
+        )
+        .map(Json)
+        .map_err(|error| MockHttpError::bad_request(error.to_string()))
 }
 
 pub(crate) async fn admin_set_runtime_stock_price(

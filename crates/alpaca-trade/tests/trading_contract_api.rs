@@ -28,7 +28,8 @@ use alpaca_trade::{
         CreateRequest as OrderCreateRequest, GetRequest as OrderGetRequest,
         ListRequest as OrdersListRequest, OptionLegRequest, Order, OrderAssetClass, OrderClass,
         OrderSide, OrderStatus, OrderType, PositionIntent, QueryOrderStatus,
-        ReplaceRequest as OrderReplaceRequest, SortDirection, TimeInForce, WaitFor,
+        ReplaceRequest as OrderReplaceRequest, SortDirection, SubmitOrderRequest, SubmitOrderStyle,
+        TimeInForce, TransitionOrderPolicy, TransitionResolution, WaitFor,
     },
     portfolio_history::{GetRequest as PortfolioHistoryRequest, Timeframe},
     positions::{CloseAllRequest, ClosePositionRequest, PositionSide},
@@ -76,6 +77,137 @@ impl TransportObserver for NetworkObserver {
             .expect("response observer mutex should not be poisoned")
             .push(event.meta.clone());
     }
+}
+
+#[tokio::test]
+async fn fractional_equity_order_lifecycle_network_contract() {
+    let (target, client, _observer) = network_client();
+
+    // 1. Real asset metadata (including extended options attributes) & account config deserialize cleanly.
+    let etha = client
+        .assets()
+        .get("ETHA")
+        .await
+        .expect("GET /v2/assets/ETHA should succeed and deserialize");
+    assert_eq!(etha.symbol, "ETHA");
+    assert!(etha.fractionable);
+
+    let spy = client
+        .assets()
+        .get("SPY")
+        .await
+        .expect("GET /v2/assets/SPY should deserialize extended asset attributes");
+    assert_eq!(spy.symbol, "SPY");
+
+    let config = client
+        .account_configurations()
+        .get()
+        .await
+        .expect("GET /v2/account/configurations should succeed");
+    assert_eq!(config.fractional_trading, Some(true));
+
+    let qty = Decimal::new(34_666_666_667, 9);
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_millis();
+
+    // 2. Fractional DAY limit buy -> transition_resolved (cancel + recreate) -> cancel_resolved.
+    let initial = client
+        .orders()
+        .submit_resolved(
+            SubmitOrderRequest::simple(
+                "ETHA",
+                qty,
+                OrderSide::Buy,
+                SubmitOrderStyle::Limit {
+                    limit_price: Decimal::new(100, 2),
+                },
+                Some(TimeInForce::Day),
+                Some(false),
+            )
+            .with_client_order_id(format!("frac-limit-init-{nonce}")),
+            Some(WaitFor::Stable),
+        )
+        .await
+        .expect("fractional DAY limit buy should be accepted");
+    assert_eq!(initial.order.qty, Some(qty));
+    assert_eq!(initial.order.time_in_force, TimeInForce::Day);
+
+    let transition = client
+        .orders()
+        .transition_resolved(
+            &initial.order.id,
+            SubmitOrderRequest::simple(
+                "ETHA",
+                qty,
+                OrderSide::Buy,
+                SubmitOrderStyle::Limit {
+                    limit_price: Decimal::new(105, 2),
+                },
+                Some(TimeInForce::Day),
+                Some(false),
+            )
+            .with_client_order_id(format!("frac-limit-mod-{nonce}")),
+            TransitionOrderPolicy::Auto,
+        )
+        .await
+        .expect("fractional limit transition should recreate cleanly");
+    let TransitionResolution::NewOrder {
+        resolved: modified,
+        recreated,
+    } = transition
+    else {
+        panic!("expected NewOrder transition for resting fractional limit order");
+    };
+    assert!(recreated, "fractional orders must transition via cancel + recreate");
+    assert_eq!(modified.order.qty, Some(qty));
+    assert_eq!(modified.order.limit_price, Some(Decimal::new(105, 2)));
+
+    let canceled = client
+        .orders()
+        .cancel_resolved(&modified.order.id)
+        .await
+        .expect("fractional limit cancel should complete");
+    assert!(canceled.order.status.is_cancel_complete());
+
+    // 3. Fractional extended-hours DAY limit buy (when asset advertises fractional_eh_enabled).
+    if etha
+        .attributes
+        .as_deref()
+        .is_some_and(|attrs| attrs.contains(&AssetAttribute::FractionalEhEnabled))
+    {
+        let eh = client
+            .orders()
+            .submit_resolved(
+                SubmitOrderRequest::simple(
+                    "ETHA",
+                    qty,
+                    OrderSide::Buy,
+                    SubmitOrderStyle::Limit {
+                        limit_price: Decimal::new(100, 2),
+                    },
+                    Some(TimeInForce::Day),
+                    Some(true),
+                )
+                .with_client_order_id(format!("frac-eh-{nonce}")),
+                Some(WaitFor::Stable),
+            )
+            .await
+            .expect("fractional extended-hours limit buy should be accepted");
+        assert_eq!(eh.order.qty, Some(qty));
+        assert!(eh.order.extended_hours);
+        let eh_canceled = client
+            .orders()
+            .cancel_resolved(&eh.order.id)
+            .await
+            .expect("fractional extended-hours cancel should complete");
+        assert!(eh_canceled.order.status.is_cancel_complete());
+    }
+
+    println!(
+        "target={target} fractional_equity_order_lifecycle_network_contract=ok symbol=ETHA qty={qty}"
+    );
 }
 
 #[tokio::test]

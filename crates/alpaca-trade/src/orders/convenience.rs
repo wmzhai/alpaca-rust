@@ -23,7 +23,7 @@ pub enum SubmitOrderPolicy {
 pub enum SubmitOrderRequest {
     Simple {
         symbol: String,
-        qty: i32,
+        qty: Decimal,
         side: OrderSide,
         style: SubmitOrderStyle,
         time_in_force: Option<TimeInForce>,
@@ -473,7 +473,7 @@ impl SubmitOrderRequest {
     #[must_use]
     pub fn simple(
         symbol: &str,
-        qty: i32,
+        qty: Decimal,
         side: OrderSide,
         style: SubmitOrderStyle,
         time_in_force: Option<TimeInForce>,
@@ -627,7 +627,19 @@ impl SubmitOrderRequest {
     fn is_replace_compatible(&self, current_order: &Order) -> bool {
         let same_style = current_order.r#type == self.style().order_type();
         match self {
-            Self::Simple { .. } => current_order.order_class != OrderClass::Mleg && same_style,
+            Self::Simple {
+                qty,
+                extended_hours,
+                ..
+            } => {
+                current_order.order_class != OrderClass::Mleg
+                    && same_style
+                    && qty.fract().is_zero()
+                    && current_order
+                        .qty
+                        .is_none_or(|existing| existing.fract().is_zero())
+                    && extended_hours.is_none_or(|flag| flag == current_order.extended_hours)
+            }
             Self::Mleg { .. } => current_order.order_class == OrderClass::Mleg && same_style,
         }
     }
@@ -678,19 +690,19 @@ impl TransitionResolution {
 impl CreateRequest {
     pub fn simple(
         symbol: &str,
-        qty: i32,
+        qty: Decimal,
         side: OrderSide,
         style: SubmitOrderStyle,
         time_in_force: Option<TimeInForce>,
         extended_hours: Option<bool>,
     ) -> Result<Self, Error> {
-        if qty == 0 {
+        if qty.is_zero() {
             return Err(Error::InvalidRequest("qty must not be 0".to_owned()));
         }
 
         let request = Self {
             symbol: Some(symbol.to_owned()),
-            qty: Some(Decimal::from(qty.abs())),
+            qty: Some(qty.abs()),
             notional: None,
             side: Some(side),
             r#type: Some(style.order_type()),
@@ -814,7 +826,7 @@ impl OrdersClient {
             self.create_resolved(
                 CreateRequest::simple(
                     &leg.symbol,
-                    leg.contract_qty(qty)?,
+                    Decimal::from(leg.contract_qty(qty)?),
                     leg.side,
                     SubmitOrderStyle::Market,
                     None,
@@ -1050,7 +1062,7 @@ mod tests {
     fn limit_request() -> SubmitOrderRequest {
         SubmitOrderRequest::simple(
             "QQQ",
-            1,
+            Decimal::ONE,
             OrderSide::Buy,
             SubmitOrderStyle::Limit {
                 limit_price: Decimal::new(111, 2),
@@ -1106,5 +1118,42 @@ mod tests {
             UpdateOutcomeKind::from_new_order_status("partially_filled"),
             Some(UpdateOutcomeKind::ReplacedNewOrderPending)
         );
+    }
+
+    #[test]
+    fn fractional_simple_orders_validate_and_require_recreate_on_transition() {
+        let fractional_qty = Decimal::new(34_666_666_667, 9);
+        let request = SubmitOrderRequest::simple(
+            "ETHA",
+            fractional_qty,
+            OrderSide::Buy,
+            SubmitOrderStyle::Limit {
+                limit_price: Decimal::new(2550, 2),
+            },
+            Some(TimeInForce::Day),
+            Some(false),
+        );
+        let created = request
+            .clone()
+            .into_create_request()
+            .expect("fractional day limit request should validate");
+        assert_eq!(created.qty, Some(fractional_qty));
+
+        assert!(request.requires_recreate(
+            &limit_order(OrderStatus::New),
+            TransitionOrderPolicy::Auto,
+        ));
+
+        let gtc_rejected = CreateRequest::simple(
+            "ETHA",
+            fractional_qty,
+            OrderSide::Buy,
+            SubmitOrderStyle::Limit {
+                limit_price: Decimal::new(2550, 2),
+            },
+            Some(TimeInForce::Gtc),
+            Some(false),
+        );
+        assert!(gtc_rejected.is_err());
     }
 }

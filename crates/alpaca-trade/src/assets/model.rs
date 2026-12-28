@@ -117,10 +117,13 @@ pub enum AssetAttribute {
     PtpWithException,
     Ipo,
     HasOptions,
+    HasOptionsExtendedHours,
     OptionsLateClose,
     FractionalEhEnabled,
     OvernightTradable,
     OvernightHalted,
+    #[serde(other)]
+    Unknown,
 }
 
 macro_rules! impl_display {
@@ -169,15 +172,40 @@ impl_display!(AssetAttribute {
     PtpWithException => "ptp_with_exception",
     Ipo => "ipo",
     HasOptions => "has_options",
+    HasOptionsExtendedHours => "has_options_extended_hours",
     OptionsLateClose => "options_late_close",
     FractionalEhEnabled => "fractional_eh_enabled",
     OvernightTradable => "overnight_tradable",
     OvernightHalted => "overnight_halted",
+    Unknown => "unknown",
 });
 
 #[cfg(test)]
 mod tests {
-    use super::Asset;
+    use super::{Asset, AssetAttribute};
+
+    #[test]
+    fn asset_deserializes_extended_options_and_unknown_attributes() {
+        let raw = r#"{
+            "id":"b0b6dd9d-8b9b-48a9-ba46-b9d54906e415",
+            "class":"us_equity",
+            "exchange":"ARCA",
+            "symbol":"SPY",
+            "name":"SPDR S&P 500 ETF Trust",
+            "status":"active",
+            "tradable":true,
+            "marginable":true,
+            "shortable":true,
+            "easy_to_borrow":true,
+            "fractionable":true,
+            "attributes":["fractional_eh_enabled","has_options","has_options_extended_hours","future_flag"]
+        }"#;
+        let asset: Asset = serde_json::from_str(raw).expect("asset with new attributes should deserialize");
+        let attrs = asset.attributes.expect("attributes present");
+        assert!(attrs.contains(&AssetAttribute::FractionalEhEnabled));
+        assert!(attrs.contains(&AssetAttribute::HasOptionsExtendedHours));
+        assert!(attrs.contains(&AssetAttribute::Unknown));
+    }
 
     #[test]
     fn asset_deserializes_when_official_omits_optional_fields() {

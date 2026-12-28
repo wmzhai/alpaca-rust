@@ -114,7 +114,7 @@ impl InstrumentPosition {
             Decimal::ZERO
         };
         let existing_cost = existing_qty * self.avg_entry_price();
-        let next_qty = existing_qty + qty;
+        let next_qty = (existing_qty + qty).normalize();
         let next_avg = if next_qty == Decimal::ZERO {
             Decimal::ZERO
         } else {
@@ -137,7 +137,7 @@ impl InstrumentPosition {
         }
         let current_qty = self.net_qty;
         let remaining_qty = if current_qty > qty {
-            current_qty - qty
+            (current_qty - qty).normalize()
         } else {
             Decimal::ZERO
         };
@@ -169,7 +169,7 @@ impl InstrumentPosition {
             Decimal::ZERO
         };
         let existing_cost = existing_qty * self.avg_entry_price();
-        let next_qty = existing_qty + qty;
+        let next_qty = (existing_qty + qty).normalize();
         let next_avg = if next_qty == Decimal::ZERO {
             Decimal::ZERO
         } else {
@@ -192,7 +192,7 @@ impl InstrumentPosition {
         }
         let current_qty = -self.net_qty;
         let remaining_qty = if current_qty > qty {
-            current_qty - qty
+            (current_qty - qty).normalize()
         } else {
             Decimal::ZERO
         };
@@ -405,7 +405,10 @@ impl PositionBook {
             if position.net_qty == Decimal::ZERO {
                 return None;
             }
-            if position.instrument_identity.symbol == symbol_or_asset_id
+            if position
+                .instrument_identity
+                .symbol
+                .eq_ignore_ascii_case(symbol_or_asset_id)
                 || position.instrument_identity.asset_id == symbol_or_asset_id
             {
                 Some(position.clone())
