@@ -947,7 +947,7 @@ export class OptionStrategy {
         const spot = refineBracketedRoot(
           lowerBound,
           upperBound,
-          (price) => this.greeksAt(price).delta,
+          (price) => this.greekAt(price, 'delta'),
           deltaTolerance,
           40,
         );
@@ -994,7 +994,7 @@ export class OptionStrategy {
       : Math.min(Math.max(input.current_price * 0.005, 0.1), 5);
     const baseStep = Math.min(Math.max(hinted, 0.05), Math.max(input.current_price, 1) * 0.1);
     const deltaTolerance = this.peakDeltaTolerance(tolerance);
-    const currentDelta = this.greeksAt(input.current_price).delta;
+    const currentDelta = this.greekAt(input.current_price, 'delta');
     ensureFinite('invalid_strategy_payoff_input', 'currentDelta', currentDelta);
     const currentPeak = { spot: input.current_price, pnl: this.pnlAt(input.current_price) };
     ensureFinite('invalid_strategy_payoff_input', 'peakPnl', currentPeak.pnl);
@@ -1026,7 +1026,7 @@ export class OptionStrategy {
       if (Math.abs(nextSpot - previousSpot) <= Number.EPSILON) {
         break;
       }
-      const nextDelta = this.greeksAt(nextSpot).delta;
+      const nextDelta = this.greekAt(nextSpot, 'delta');
       ensureFinite('invalid_strategy_payoff_input', 'nextDelta', nextDelta);
       const nextPnl = this.pnlAt(nextSpot);
       ensureFinite('invalid_strategy_payoff_input', 'peakPnl', nextPnl);

@@ -646,6 +646,21 @@ function runCase(item: FixtureCase): unknown {
         dividendYield: Number(item.input.dividend_yield),
         volatility: Number(item.input.volatility),
       });
+    case 'pricing.calibrate_iv_to_mark':
+      return pricing.calibrateIvToMark({
+        spot: Number(item.input.spot),
+        strike: Number(item.input.strike),
+        years: Number(item.input.years),
+        rate: Number(item.input.rate),
+        optionRight: item.input.option_right as 'call' | 'put',
+        mark: Number(item.input.mark),
+        fallbackIv: item.input.fallback_iv == null ? null : Number(item.input.fallback_iv),
+      });
+    case 'analysis.calibrate_positions_to_mark':
+      return analysis.calibratePositionsToMark(
+        item.input.positions as OptionPosition[],
+        item.input as unknown as analysis.CalibratePositionsToMarkInput,
+      ).map((position) => position.snapshot.implied_volatility ?? null);
     case 'analysis.analyze_strategy': {
       const payload = analysisPayload(item.input);
       return analysis.analyzeStrategy(payload.analysis, payload.options);

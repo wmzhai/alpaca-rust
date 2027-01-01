@@ -58,6 +58,15 @@ Pricing, Greeks, IV, probability, and analysis modules do not directly accept "n
 - does not perform time conversion
 - `target_price` uses the same per-contract price unit as the theoretical price
 
+### `calibrate_iv_to_mark`
+
+- prices with `price_default` at `dividend_yield = 0`; the caller supplies `years` and `rate` (strategy paths use the leg's curve rate)
+- returns `fallback_iv` unchanged when it already prices within `1e-4` of `mark`
+- returns `fallback_iv` when `mark` is at or below intrinsic plus `1e-4`, when `years <= 0`, or when spot, strike, mark, or rate are non-finite or non-positive; `fallback_iv` may be null, and then the result is null
+- otherwise seeds from `fallback_iv` (when inside `[0.005, 5]`) or `0.25, 0.5, 0.15, 1, 0.08, 2`, expands the bracket geometrically inside `[0.005, 5]`, and bisects up to 40 steps until the price is within `1e-4` or the bracket is narrower than `1e-6`; an unbracketable mark returns `fallback_iv`
+- TS keeps a 2048-entry FIFO cache keyed by `right|strike|years|rate|spot|mark|fallback`; Rust does not cache because one solve costs microseconds
+- `calibrate_positions_to_mark` uses the two-sided mid when bid and ask are both positive, else a positive mark, else keeps the provider IV; the spot is the leg's positive `snapshot.underlying_price` (the price the quote was taken against), else the book `underlying_price`; years are expiration close minus `evaluation_time`, and the rate is read from `rate_curve` or the active curve at those years
+
 ### `gamma_black_scholes`
 
 - is a focused Rust-only public API; the TypeScript companion does not mirror it
@@ -220,6 +229,18 @@ Goals:
 - if a regular Friday is not a valid expiration, the rule falls back to the effective trading-day expiration for that weekly product
 
 ## Analysis Semantics
+
+### `analyze_strategy` price scan
+
+`break_even`, `peak`, and `probability` share one PnL-only pass per call (the OptionStrat `getProfitLossFunctionCharacteristics` shape):
+
+- window: `[lower_bound, upper_bound]`, or `profit_loss_scan_window(underlying_price, implied_move, strikes)` when `price_search.implied_move` is set; `curve` always uses the bounds and `scan_step`
+- live books: `samples` points (default 500) evenly spaced across the window plus every strike and caller `nodes` inside it; each point reads `p(x)` and the forward slope `g(x) = (p(x + 0.001) - p(x)) / 0.001`; a slope sign change (ignoring `|g| <= tolerance`) is bisected to a derivative zero, and a PnL sign change between adjacent points (samples and derivative zeros) is bisected to a directed zero
+- books whose legs are all expired at `evaluation_time` (or stock only): PnL is evaluated only at `[lower, strikes inside, upper]`, and break-evens are exact linear interpolations between those knots
+- `points` are the directed zeros; `touches` are evaluated points with `|pnl| <= tolerance`; profit regions, `lower_is_window` / `upper_is_window`, and `at_boundary` are relative to the scanned window
+- `peak` is the largest evaluated PnL (samples, knots, derivative zeros); `probability` feeds the same zeros, best and worst PnL, and the PnL at spot into `chance_of_profit`
+- `samples > max_samples` marks break-even, peak, and probability `budget_exhausted`; `curve` is `budget_exhausted` when its `scan_step` sample count exceeds `max_samples`
+- leg values are cached by leg index and price inside one call and never across calls; single-Greek paths (theta-zero theta, peak-search delta) price only that Greek
 
 ### `annualized_premium_yield`
 

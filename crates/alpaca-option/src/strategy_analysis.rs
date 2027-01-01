@@ -1,19 +1,22 @@
 //! Generic strategy analysis. Callers choose the book, the clock, and which sections to run.
 //! Nothing here names a strategy or reads a database.
 
-use std::collections::BTreeSet;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
 
 use alpaca_time::clock;
+use alpaca_time::expiration;
 use alpaca_time::session;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde::{Deserialize, Serialize};
 
+use crate::contract;
 use crate::error::{OptionError, OptionResult};
-use crate::numeric;
 use crate::option_strategy::OptionStrategy;
+use crate::pricing::{self, CalibrateIvToMarkInput, GreekName};
 use crate::probability::{self, ChanceOfProfitInput, DirectedBreakEven};
-use crate::rate::RiskFreeRatePoint;
+use crate::rate::{RiskFreeRatePoint, active_curve, rate_on_curve};
 use crate::types::{
     Greeks, OptionPosition, OptionRight, OptionStrategyCurvePoint, quote_mid_option_value,
 };
@@ -28,6 +31,9 @@ const DEFAULT_MAX_ITERATIONS: usize = 80;
 const DEFAULT_MAX_SAMPLES: usize = 4096;
 const DEFAULT_THETA_PRECISION_SECONDS: i64 = 3600;
 const DEFAULT_THETA_ITERATIONS: usize = 64;
+const DEFAULT_SCAN_SAMPLES: usize = 500;
+/// Forward-difference bump of the PnL slope, a tenth of the smallest quote tick.
+const DERIVATIVE_BUMP: f64 = 0.001;
 
 fn invalid(message: impl Into<String>) -> OptionError {
     OptionError::new("invalid_analysis_input", message)
@@ -157,6 +163,14 @@ pub struct PriceSearch {
     pub max_iterations: Option<usize>,
     #[serde(default)]
     pub max_samples: Option<usize>,
+    /// One-sigma price move. When set, break_even, peak, and probability scan
+    /// `probability::profit_loss_scan_window(underlying_price, implied_move, strikes)`
+    /// instead of `[lower_bound, upper_bound]`. `curve` always uses the bounds.
+    #[serde(default)]
+    pub implied_move: Option<f64>,
+    /// Evenly spaced PnL samples of the break_even / peak / probability pass. Default 500.
+    #[serde(default)]
+    pub samples: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -293,8 +307,9 @@ fn analyze_strategy_inner(
     let strategy = build_strategy(input, &book)?;
 
     let mut analysis = empty_analysis(&book);
+    let evaluator = PnlEvaluator::new(&strategy);
     if wants(AnalysisSection::Mark) {
-        fill_mark(&mut analysis, input, &strategy, &book)?;
+        fill_mark(&mut analysis, input, &evaluator, &book)?;
     }
     if wants(AnalysisSection::Greeks) {
         analysis.greeks = Some(strategy.greeks_at(input.underlying_price)?);
@@ -309,40 +324,45 @@ fn analyze_strategy_inner(
             .price_search
             .as_ref()
             .ok_or_else(|| invalid("price_search is required for break_even, curve, peak, or probability"))?;
-        validate_search(search)?;
-        let step = search.scan_step.unwrap_or(DEFAULT_SCAN_STEP);
-        let max_samples = search.max_samples.unwrap_or(DEFAULT_MAX_SAMPLES);
-        if sample_count(search.lower_bound, search.upper_bound, step) > max_samples {
-            if wants(AnalysisSection::BreakEven) {
-                analysis.break_even_status = SectionStatus::BudgetExhausted;
-            }
-            if wants(AnalysisSection::Curve) {
+        let limits = validate_search(search)?;
+        if wants(AnalysisSection::Curve) {
+            if sample_count(search.lower_bound, search.upper_bound, limits.step) > limits.max_samples {
                 analysis.curve_status = SectionStatus::BudgetExhausted;
-            }
-            if wants(AnalysisSection::Peak) {
-                analysis.peak_status = SectionStatus::BudgetExhausted;
-            }
-            if wants(AnalysisSection::Probability) {
-                analysis.probability_status = SectionStatus::BudgetExhausted;
-            }
-        } else {
-            if wants(AnalysisSection::BreakEven) || wants(AnalysisSection::Probability) {
-                let section = break_even_section(&strategy, search)?;
-                if wants(AnalysisSection::Probability) {
-                    fill_probability(&mut analysis, input, options, &strategy, search, &section)?;
-                }
-                if wants(AnalysisSection::BreakEven) {
-                    analysis.break_even = Some(section);
-                    analysis.break_even_status = SectionStatus::Ok;
-                }
-            }
-            if wants(AnalysisSection::Curve) {
-                analysis.curve = Some(strategy.sample_curve(search.lower_bound, search.upper_bound, step)?);
+            } else {
+                analysis.curve =
+                    Some(strategy.sample_curve(search.lower_bound, search.upper_bound, limits.step)?);
                 analysis.curve_status = SectionStatus::Ok;
             }
-            if wants(AnalysisSection::Peak) {
-                analysis.peak = Some(peak_section(&strategy, search)?);
-                analysis.peak_status = SectionStatus::Ok;
+        }
+        if wants(AnalysisSection::BreakEven)
+            || wants(AnalysisSection::Peak)
+            || wants(AnalysisSection::Probability)
+        {
+            if limits.samples > limits.max_samples {
+                if wants(AnalysisSection::BreakEven) {
+                    analysis.break_even_status = SectionStatus::BudgetExhausted;
+                }
+                if wants(AnalysisSection::Peak) {
+                    analysis.peak_status = SectionStatus::BudgetExhausted;
+                }
+                if wants(AnalysisSection::Probability) {
+                    analysis.probability_status = SectionStatus::BudgetExhausted;
+                }
+            } else {
+                let window = scan_window(&strategy, input, search);
+                let scan = pnl_characteristics(&strategy, &evaluator, window, search, &limits)?;
+                if wants(AnalysisSection::BreakEven) {
+                    analysis.break_even =
+                        Some(break_even_section(&strategy, &evaluator, &scan, limits.tolerance)?);
+                    analysis.break_even_status = SectionStatus::Ok;
+                }
+                if wants(AnalysisSection::Peak) {
+                    analysis.peak = Some(peak_section(&scan, limits.tolerance));
+                    analysis.peak_status = SectionStatus::Ok;
+                }
+                if wants(AnalysisSection::Probability) {
+                    fill_probability(&mut analysis, input, options, &evaluator, &scan)?;
+                }
             }
         }
     }
@@ -356,9 +376,8 @@ fn analyze_strategy_inner(
             timed.evaluation_time = timestamp.to_string();
             build_strategy(&timed, &book).ok().and_then(|timed_strategy| {
                 timed_strategy
-                    .greeks_at(input.underlying_price)
+                    .greek_at(input.underlying_price, GreekName::Theta)
                     .ok()
-                    .map(|greeks| greeks.theta)
                     .filter(|theta| theta.is_finite())
             })
         })?;
@@ -536,10 +555,10 @@ fn empty_analysis(book: &ResolvedBook) -> StrategyAnalysis {
 fn fill_mark(
     analysis: &mut StrategyAnalysis,
     input: &StrategyAnalysisInput,
-    strategy: &OptionStrategy,
+    evaluator: &PnlEvaluator<'_>,
     book: &ResolvedBook,
 ) -> OptionResult<()> {
-    let model = decimal_from_f64(strategy.mark_value_at(input.underlying_price)?)?;
+    let model = decimal_from_f64(evaluator.mark_value_at(input.underlying_price)?)?;
     let stock_value = decimal_from_f64(f64::from(input.stock_qty) * input.underlying_price)?;
     let mid = quote_mid_option_value(&input.positions, structure_scale(input.qty)?).map(|option_value| option_value + stock_value);
     let regular = session::is_regular_session_at(input.evaluation_time.trim());
@@ -561,7 +580,15 @@ fn fill_mark(
     Ok(())
 }
 
-fn validate_search(search: &PriceSearch) -> OptionResult<()> {
+struct SearchLimits {
+    step: f64,
+    tolerance: f64,
+    max_iterations: usize,
+    max_samples: usize,
+    samples: usize,
+}
+
+fn validate_search(search: &PriceSearch) -> OptionResult<SearchLimits> {
     if !search.lower_bound.is_finite() || search.lower_bound < 0.0 {
         return Err(invalid(format!(
             "lower_bound must be non-negative: {}",
@@ -578,76 +605,60 @@ fn validate_search(search: &PriceSearch) -> OptionResult<()> {
     if !step.is_finite() || step <= 0.0 {
         return Err(invalid(format!("scan_step must be positive: {step}")));
     }
-    if let Some(tolerance) = search.tolerance {
-        if !tolerance.is_finite() || tolerance <= 0.0 {
-            return Err(invalid(format!("tolerance must be positive: {tolerance}")));
+    let tolerance = search.tolerance.unwrap_or(DEFAULT_TOLERANCE);
+    if !tolerance.is_finite() || tolerance <= 0.0 {
+        return Err(invalid(format!("tolerance must be positive: {tolerance}")));
+    }
+    let max_iterations = search.max_iterations.unwrap_or(DEFAULT_MAX_ITERATIONS);
+    if max_iterations == 0 {
+        return Err(invalid("max_iterations must be greater than zero"));
+    }
+    let max_samples = search.max_samples.unwrap_or(DEFAULT_MAX_SAMPLES);
+    if max_samples == 0 {
+        return Err(invalid("max_samples must be greater than zero"));
+    }
+    let samples = search.samples.unwrap_or(DEFAULT_SCAN_SAMPLES);
+    if samples < 2 {
+        return Err(invalid(format!(
+            "samples must be an integer of at least 2: {samples}"
+        )));
+    }
+    if let Some(implied_move) = search.implied_move {
+        if !implied_move.is_finite() || implied_move < 0.0 {
+            return Err(invalid(format!(
+                "implied_move must be finite and non-negative: {implied_move}"
+            )));
         }
     }
-    if let Some(max_iterations) = search.max_iterations {
-        if max_iterations == 0 {
-            return Err(invalid("max_iterations must be greater than zero"));
-        }
-    }
-    if let Some(max_samples) = search.max_samples {
-        if max_samples == 0 {
-            return Err(invalid("max_samples must be greater than zero"));
-        }
-    }
-    Ok(())
+    Ok(SearchLimits {
+        step,
+        tolerance,
+        max_iterations,
+        max_samples,
+        samples,
+    })
 }
 
 fn sample_count(lower: f64, upper: f64, step: f64) -> usize {
     ((upper - lower) / step).ceil() as usize + 1
 }
 
-fn turning_nodes(
-    strategy: &OptionStrategy,
-    nodes: &[f64],
-    tolerance: f64,
-    max_iterations: usize,
-) -> Vec<f64> {
-    let mut extra = Vec::new();
-    for pair in nodes.windows(2) {
-        let left = pair[0];
-        let right = pair[1];
-        if right <= left + tolerance {
-            continue;
-        }
-        let Ok(left_greeks) = strategy.greeks_at(left) else {
-            continue;
-        };
-        let Ok(right_greeks) = strategy.greeks_at(right) else {
-            continue;
-        };
-        let left_delta = left_greeks.delta;
-        let right_delta = right_greeks.delta;
-        if !left_delta.is_finite()
-            || !right_delta.is_finite()
-            || left_delta.abs() <= tolerance
-            || right_delta.abs() <= tolerance
-            || left_delta.signum() == right_delta.signum()
-        {
-            continue;
-        }
-        if let Ok(at) = numeric::refine_bracketed_root(
-            left,
-            right,
-            |price| strategy.greeks_at(price).map(|greeks| greeks.delta),
-            Some(tolerance.max(1e-8)),
-            Some(max_iterations),
-        ) {
-            extra.push(at);
-        }
+/// `-1`, `0`, or `1`. Unlike `f64::signum`, zero maps to `0`.
+fn sign(value: f64) -> i8 {
+    if value > 0.0 {
+        1
+    } else if value < 0.0 {
+        -1
+    } else {
+        0
     }
-    extra
 }
 
-fn merge_nodes(mut nodes: Vec<f64>, extra: &[f64]) -> Vec<f64> {
-    nodes.extend_from_slice(extra);
-    nodes.retain(|value| value.is_finite());
-    nodes.sort_by(|left, right| left.total_cmp(right));
-    let mut unique = Vec::with_capacity(nodes.len());
-    for value in nodes {
+fn sorted_unique(mut values: Vec<f64>) -> Vec<f64> {
+    values.retain(|value| value.is_finite());
+    values.sort_by(|left, right| left.total_cmp(right));
+    let mut unique = Vec::with_capacity(values.len());
+    for value in values {
         if unique
             .last()
             .is_none_or(|previous: &f64| (previous - value).abs() > NODE_DEDUPE)
@@ -658,81 +669,305 @@ fn merge_nodes(mut nodes: Vec<f64>, extra: &[f64]) -> Vec<f64> {
     unique
 }
 
-fn search_nodes(strategy: &OptionStrategy, search: &PriceSearch) -> Vec<f64> {
-    let mut nodes = vec![search.lower_bound, search.upper_bound];
-    nodes.extend(search.nodes.iter().copied());
+/// PnL of the analyzed book with a per-call cache of each leg's value, keyed by leg index and
+/// price bits. Same arithmetic as `OptionStrategy::pnl_at`, so cached and uncached values match.
+struct PnlEvaluator<'a> {
+    strategy: &'a OptionStrategy,
+    caches: RefCell<Vec<HashMap<u64, f64>>>,
+    qty: f64,
+    entry: f64,
+}
+
+impl<'a> PnlEvaluator<'a> {
+    fn new(strategy: &'a OptionStrategy) -> Self {
+        Self {
+            strategy,
+            caches: RefCell::new(vec![HashMap::new(); strategy.leg_count()]),
+            qty: f64::from(strategy.qty),
+            entry: strategy.entry_value_f64(),
+        }
+    }
+
+    fn mark_value_at(&self, price: f64) -> OptionResult<f64> {
+        let mut caches = self.caches.borrow_mut();
+        if caches.is_empty() && (!price.is_finite() || price < 0.0) {
+            return Err(OptionError::new(
+                "invalid_strategy_payoff_input",
+                format!("underlying_price must be non-negative: {price}"),
+            ));
+        }
+        let mut total = 0.0;
+        for (index, cache) in caches.iter_mut().enumerate() {
+            let value = match cache.get(&price.to_bits()) {
+                Some(value) => *value,
+                None => {
+                    let value = self.strategy.leg_value_at(index, price)?;
+                    cache.insert(price.to_bits(), value);
+                    value
+                }
+            };
+            total += value;
+        }
+        Ok(total * self.qty + self.strategy.stock_value_f64(price))
+    }
+
+    fn pnl_at(&self, price: f64) -> OptionResult<f64> {
+        Ok(self.mark_value_at(price)? - self.entry)
+    }
+
+    /// PnL, or NaN when the model cannot price `price`.
+    fn safe_pnl_at(&self, price: f64) -> f64 {
+        self.pnl_at(price).unwrap_or(f64::NAN)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PnlNode {
+    at: f64,
+    pnl: f64,
+}
+
+/// One PnL-only pass over the price window, shared by break_even, peak, and probability.
+struct PnlCharacteristics {
+    lower: f64,
+    upper: f64,
+    nodes: Vec<PnlNode>,
+    points: Vec<DirectedRoot>,
+    max_spot: f64,
+    max_value: f64,
+    min_value: f64,
+}
+
+fn scan_window(
+    strategy: &OptionStrategy,
+    input: &StrategyAnalysisInput,
+    search: &PriceSearch,
+) -> (f64, f64) {
+    let Some(implied_move) = search.implied_move else {
+        return (search.lower_bound, search.upper_bound);
+    };
+    let strikes = strategy
+        .positions()
+        .iter()
+        .filter_map(|position| position.strike)
+        .filter(|strike| strike.is_finite())
+        .collect::<Vec<_>>();
+    probability::profit_loss_scan_window(input.underlying_price, implied_move, &strikes)
+}
+
+fn window_knots(strategy: &OptionStrategy, search: &PriceSearch, lower: f64, upper: f64) -> Vec<f64> {
+    let mut knots = vec![lower, upper];
     for position in strategy.positions() {
         if let Some(strike) = position.strike {
-            if strike >= search.lower_bound && strike <= search.upper_bound {
-                nodes.push(strike);
+            if strike > lower && strike < upper {
+                knots.push(strike);
             }
         }
     }
-    let step = search.scan_step.unwrap_or(DEFAULT_SCAN_STEP);
-    let mut spot = search.lower_bound;
-    while spot < search.upper_bound {
-        spot = (spot + step).min(search.upper_bound);
-        nodes.push(spot);
-    }
-    nodes.retain(|value| value.is_finite());
-    nodes.sort_by(|left, right| left.total_cmp(right));
-    let mut unique = Vec::with_capacity(nodes.len());
-    for value in nodes {
-        if unique
-            .last()
-            .is_none_or(|previous: &f64| (previous - value).abs() > NODE_DEDUPE)
-        {
-            unique.push(value);
+    for node in &search.nodes {
+        if *node > lower && *node < upper {
+            knots.push(*node);
         }
     }
-    unique
+    knots
+}
+
+/// Bisection of a sign change. `left_value` is already known and of opposite sign to the right end.
+fn bisect_sign_change<F>(
+    mut evaluate: F,
+    left: f64,
+    right: f64,
+    left_value: f64,
+    tolerance: f64,
+    max_iterations: usize,
+) -> f64
+where
+    F: FnMut(f64) -> f64,
+{
+    let mut lower = left;
+    let mut upper = right;
+    let lower_sign = sign(left_value);
+    let mut iteration = 0;
+    while iteration < max_iterations && upper - lower > tolerance {
+        iteration += 1;
+        let mid = (lower + upper) / 2.0;
+        let value = evaluate(mid);
+        if !value.is_finite() || value == 0.0 {
+            return mid;
+        }
+        if sign(value) == lower_sign {
+            lower = mid;
+        } else {
+            upper = mid;
+        }
+    }
+    (lower + upper) / 2.0
+}
+
+fn pnl_characteristics(
+    strategy: &OptionStrategy,
+    evaluator: &PnlEvaluator<'_>,
+    window: (f64, f64),
+    search: &PriceSearch,
+    limits: &SearchLimits,
+) -> OptionResult<PnlCharacteristics> {
+    let (lower, upper) = window;
+    let tolerance = limits.tolerance;
+    let max_iterations = limits.max_iterations;
+    let pnl = |price: f64| evaluator.safe_pnl_at(price);
+    // Every leg already expired: the payoff is piecewise linear between strikes,
+    // so the knots alone give exact extremes and break-evens.
+    let linear = strategy
+        .positions()
+        .iter()
+        .all(|position| position.valuation_years.unwrap_or(0.0) <= 0.0);
+    let mut nodes = Vec::new();
+    if linear {
+        for at in sorted_unique(window_knots(strategy, search, lower, upper)) {
+            nodes.push(PnlNode { at, pnl: pnl(at) });
+        }
+    } else {
+        let count = limits.samples;
+        let step = (upper - lower) / (count - 1) as f64;
+        let mut grid = window_knots(strategy, search, lower, upper);
+        for index in 1..count - 1 {
+            grid.push(lower + index as f64 * step);
+        }
+        let slope = |price: f64, value: f64| (pnl(price + DERIVATIVE_BUMP) - value) / DERIVATIVE_BUMP;
+        let slope_sign = |value: f64| if value.abs() <= tolerance { 0 } else { sign(value) };
+        let mut extrema = Vec::new();
+        let mut previous: Option<(f64, i8)> = None;
+        for at in sorted_unique(grid) {
+            let value = pnl(at);
+            if !value.is_finite() {
+                previous = None;
+                continue;
+            }
+            nodes.push(PnlNode { at, pnl: value });
+            let gradient = slope(at, value);
+            if !gradient.is_finite() {
+                previous = None;
+                continue;
+            }
+            let current = slope_sign(gradient);
+            if current == 0 {
+                continue;
+            }
+            if let Some((previous_at, previous_sign)) = previous {
+                if previous_sign != current {
+                    extrema.push(bisect_sign_change(
+                        |price| {
+                            let gradient_at = slope(price, pnl(price));
+                            if gradient_at.abs() <= tolerance { 0.0 } else { gradient_at }
+                        },
+                        previous_at,
+                        at,
+                        f64::from(previous_sign),
+                        tolerance,
+                        max_iterations,
+                    ));
+                }
+            }
+            previous = Some((at, current));
+        }
+        for at in extrema {
+            let value = pnl(at);
+            if value.is_finite() {
+                nodes.push(PnlNode { at, pnl: value });
+            }
+        }
+        nodes.sort_by(|left, right| left.at.total_cmp(&right.at));
+    }
+    if nodes.is_empty() {
+        return Err(invalid("PnL is unavailable across the whole price window"));
+    }
+
+    let mut points: Vec<DirectedRoot> = Vec::new();
+    let duplicate_gap = tolerance.max(1e-4);
+    let mut last: Option<PnlNode> = None;
+    let mut first_zero: Option<f64> = None;
+    for node in &nodes {
+        let current = sign(node.pnl);
+        if current == 0 {
+            if last.is_some() && first_zero.is_none() {
+                first_zero = Some(node.at);
+            }
+            continue;
+        }
+        if let Some(previous) = last {
+            let last_sign = sign(previous.pnl);
+            if last_sign != current {
+                let at = first_zero.unwrap_or_else(|| {
+                    if linear {
+                        previous.at
+                            - (previous.pnl * (node.at - previous.at)) / (node.pnl - previous.pnl)
+                    } else {
+                        bisect_sign_change(
+                            pnl,
+                            previous.at,
+                            node.at,
+                            previous.pnl,
+                            tolerance,
+                            max_iterations,
+                        )
+                    }
+                });
+                if points
+                    .last()
+                    .is_none_or(|point| (point.at - at).abs() > duplicate_gap)
+                {
+                    points.push(DirectedRoot {
+                        at,
+                        direction: if current > last_sign { 1 } else { -1 },
+                    });
+                }
+            }
+        }
+        last = Some(*node);
+        first_zero = None;
+    }
+
+    let mut max_spot = lower;
+    let mut max_value = f64::NEG_INFINITY;
+    let mut min_value = f64::INFINITY;
+    for node in &nodes {
+        if node.pnl > max_value {
+            max_spot = node.at;
+            max_value = node.pnl;
+        }
+        if node.pnl < min_value {
+            min_value = node.pnl;
+        }
+    }
+    Ok(PnlCharacteristics {
+        lower,
+        upper,
+        nodes,
+        points,
+        max_spot,
+        max_value,
+        min_value,
+    })
 }
 
 fn break_even_section(
     strategy: &OptionStrategy,
-    search: &PriceSearch,
+    evaluator: &PnlEvaluator<'_>,
+    scan: &PnlCharacteristics,
+    tolerance: f64,
 ) -> OptionResult<BreakEvenSection> {
-    let tolerance = search.tolerance.unwrap_or(DEFAULT_TOLERANCE);
-    let max_iterations = search.max_iterations.unwrap_or(DEFAULT_MAX_ITERATIONS);
-    let sampled = search_nodes(strategy, search);
-    let nodes = merge_nodes(
-        sampled.clone(),
-        &turning_nodes(strategy, &sampled, tolerance, max_iterations),
-    );
-    let max_samples = search.max_samples.unwrap_or(DEFAULT_MAX_SAMPLES);
-    if nodes.len() > max_samples {
-        return Err(invalid(
-            "break-even node count exceeds max_samples; raise the budget or widen scan_step",
-        ));
-    }
-    let mut touches = Vec::new();
-    for price in &nodes {
-        let pnl = strategy.pnl_at(*price)?;
-        if pnl.abs() <= tolerance {
-            touches.push(*price);
-        }
-    }
-    let directed = probability::polished_directed_break_evens(
-        &nodes,
-        |price| strategy.pnl_at(price).unwrap_or(f64::NAN),
-        tolerance,
-        max_iterations,
-    )?;
-    let mut points = directed
-        .into_iter()
-        .map(|point| DirectedRoot {
-            at: point.at,
-            direction: point.direction,
-        })
+    let touches = scan
+        .nodes
+        .iter()
+        .filter(|node| node.pnl.abs() <= tolerance)
+        .map(|node| node.at)
         .collect::<Vec<_>>();
-    let duplicate_gap = tolerance.max(1e-4);
-    points.dedup_by(|right, left| (left.at - right.at).abs() <= duplicate_gap);
-    let (profit_regions, range_status) = profit_regions(strategy, search, &points)?;
+    let (profit_regions, range_status) = profit_regions(evaluator, scan, tolerance)?;
     let (lower_slope, upper_slope) = terminal_slopes(strategy);
     let lower_truncated = profit_regions.iter().any(|region| region.lower_is_window);
     let upper_truncated = profit_regions.iter().any(|region| region.upper_is_window);
     Ok(BreakEvenSection {
-        points,
+        points: scan.points.clone(),
         touches,
         profit_regions,
         range_status,
@@ -744,14 +979,14 @@ fn break_even_section(
 }
 
 fn profit_regions(
-    strategy: &OptionStrategy,
-    search: &PriceSearch,
-    points: &[DirectedRoot],
+    evaluator: &PnlEvaluator<'_>,
+    scan: &PnlCharacteristics,
+    tolerance: f64,
 ) -> OptionResult<(Vec<ProfitRegion>, RangeStatus)> {
-    let tolerance = search.tolerance.unwrap_or(DEFAULT_TOLERANCE);
+    let points = &scan.points;
     if points.is_empty() {
-        let mid = (search.lower_bound + search.upper_bound) / 2.0;
-        let pnl = strategy.pnl_at(mid)?;
+        let mid = (scan.lower + scan.upper) / 2.0;
+        let pnl = evaluator.pnl_at(mid)?;
         let status = if pnl > tolerance {
             RangeStatus::NoRootProfit
         } else if pnl < -tolerance {
@@ -761,8 +996,8 @@ fn profit_regions(
         };
         let regions = if status == RangeStatus::NoRootProfit {
             vec![ProfitRegion {
-                lower: search.lower_bound,
-                upper: search.upper_bound,
+                lower: scan.lower,
+                upper: scan.upper,
                 lower_is_window: true,
                 upper_is_window: true,
             }]
@@ -774,23 +1009,23 @@ fn profit_regions(
 
     let mut regions = Vec::new();
     let mut in_profit = points[0].direction < 0;
-    let mut left = search.lower_bound;
+    let mut left = scan.lower;
     for point in points {
         if in_profit && point.at > left {
             regions.push(ProfitRegion {
                 lower: left,
                 upper: point.at,
-                lower_is_window: (left - search.lower_bound).abs() <= NODE_DEDUPE,
+                lower_is_window: (left - scan.lower).abs() <= NODE_DEDUPE,
                 upper_is_window: false,
             });
         }
         in_profit = !in_profit;
         left = point.at;
     }
-    if in_profit && search.upper_bound > left {
+    if in_profit && scan.upper > left {
         regions.push(ProfitRegion {
             lower: left,
-            upper: search.upper_bound,
+            upper: scan.upper,
             lower_is_window: false,
             upper_is_window: true,
         });
@@ -816,64 +1051,23 @@ fn terminal_slopes(strategy: &OptionStrategy) -> (f64, f64) {
     (stock - 100.0 * put_qty, stock + 100.0 * call_qty)
 }
 
-struct RefinedExtrema {
-    max_spot: f64,
-    max_value: f64,
-    min_value: f64,
-    tolerance: f64,
-}
-
-fn refined_extrema(strategy: &OptionStrategy, search: &PriceSearch) -> OptionResult<RefinedExtrema> {
-    let step = search.scan_step.unwrap_or(DEFAULT_SCAN_STEP);
-    let coarse = numeric::scan_range_extrema(
-        search.lower_bound,
-        search.upper_bound,
-        Some(step),
-        |price| strategy.pnl_at(price),
-    )?;
-    let tolerance = search.tolerance.unwrap_or(DEFAULT_TOLERANCE);
-    let max_iterations = search.max_iterations.unwrap_or(DEFAULT_MAX_ITERATIONS);
-    let sampled = search_nodes(strategy, search);
-    let mut max_spot = coarse.max_spot;
-    let mut max_value = coarse.max_value;
-    let mut min_value = coarse.min_value;
-    for price in turning_nodes(strategy, &sampled, tolerance, max_iterations) {
-        let value = strategy.pnl_at(price)?;
-        if value > max_value {
-            max_spot = price;
-            max_value = value;
-        }
-        if value < min_value {
-            min_value = value;
-        }
-    }
-    Ok(RefinedExtrema {
-        max_spot,
-        max_value,
-        min_value,
-        tolerance,
-    })
-}
-
-fn peak_section(strategy: &OptionStrategy, search: &PriceSearch) -> OptionResult<PeakSection> {
-    let extrema = refined_extrema(strategy, search)?;
-    Ok(PeakSection {
-        spot: extrema.max_spot,
-        pnl: extrema.max_value,
-        at_boundary: (extrema.max_spot - search.lower_bound).abs() <= extrema.tolerance
-            || (extrema.max_spot - search.upper_bound).abs() <= extrema.tolerance,
+fn peak_section(scan: &PnlCharacteristics, tolerance: f64) -> PeakSection {
+    PeakSection {
+        spot: scan.max_spot,
+        pnl: scan.max_value,
+        at_boundary: (scan.max_spot - scan.lower).abs() <= tolerance
+            || (scan.max_spot - scan.upper).abs() <= tolerance,
         window_limited: true,
-        non_positive: extrema.max_value <= extrema.tolerance,
-    })
+        non_positive: scan.max_value <= tolerance,
+    }
 }
 
 fn fill_probability(
     analysis: &mut StrategyAnalysis,
     input: &StrategyAnalysisInput,
     options: &StrategyAnalysisOptions,
-    strategy: &OptionStrategy,
-    search: &PriceSearch,
-    section: &BreakEvenSection,
+    evaluator: &PnlEvaluator<'_>,
+    scan: &PnlCharacteristics,
 ) -> OptionResult<()> {
     let Some(request) = options.probability.as_ref() else {
         analysis.probability_status = SectionStatus::Unavailable;
@@ -888,8 +1082,7 @@ fn fill_probability(
         analysis.probability_status = SectionStatus::Unavailable;
         return Ok(());
     }
-    let extrema = refined_extrema(strategy, search)?;
-    let breakevens = section
+    let breakevens = scan
         .points
         .iter()
         .map(|point| DirectedBreakEven {
@@ -897,14 +1090,14 @@ fn fill_probability(
             direction: point.direction,
         })
         .collect::<Vec<_>>();
-    let pnl_without = strategy.pnl_at(input.underlying_price)?;
+    let pnl_without = evaluator.pnl_at(input.underlying_price)?;
     analysis.probability = Some(probability::chance_of_profit(ChanceOfProfitInput {
         spot: input.underlying_price,
         days: request.horizon_days,
         volatility: request.volatility,
         breakevens: &breakevens,
-        max_profit: extrema.max_value,
-        min_pnl: extrema.min_value,
+        max_profit: scan.max_value,
+        min_pnl: scan.min_value,
         pnl_without_break_even: pnl_without,
     })?);
     analysis.probability_status = SectionStatus::Ok;
@@ -1023,4 +1216,108 @@ where
         ),
         at: Some(at),
     })
+}
+
+/// Input of [`calibrate_positions_to_mark`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CalibratePositionsToMarkInput {
+    pub underlying_price: f64,
+    pub evaluation_time: String,
+    /// Treasury curve used for each leg's rate. Absent uses the active curve, like
+    /// `OptionStrategy::prepare`.
+    #[serde(default)]
+    pub rate_curve: Option<Vec<RateCurvePoint>>,
+}
+
+/// Two-sided mid when bid and ask are both positive, else a positive mark, else `None`.
+fn calibration_target(position: &OptionPosition) -> Option<f64> {
+    let quote = &position.snapshot.quote;
+    if let (Some(bid), Some(ask)) = (quote.bid, quote.ask) {
+        if bid.is_finite() && ask.is_finite() && bid > 0.0 && ask > 0.0 {
+            return Some((bid + ask) / 2.0);
+        }
+    }
+    quote.mark.filter(|mark| mark.is_finite() && *mark > 0.0)
+}
+
+/// The spot the leg's quote was taken against: a positive `snapshot.underlying_price`
+/// (for example the close used off hours), else the book's `underlying_price`.
+fn calibration_spot(position: &OptionPosition, underlying_price: f64) -> f64 {
+    position
+        .snapshot
+        .underlying_price
+        .filter(|spot| spot.is_finite() && *spot > 0.0)
+        .unwrap_or(underlying_price)
+}
+
+/// Copies of `positions` whose `snapshot.implied_volatility` is re-solved with
+/// [`pricing::calibrate_iv_to_mark`] (dividend yield 0) against each leg's quote.
+///
+/// The target is the two-sided mid, else a positive mark; a leg without either, an
+/// unparsable contract, or an unbracketable mark keeps its provider IV. Years and rates
+/// follow `OptionStrategy`: expiration close minus `evaluation_time`, and `rate_curve`
+/// (or the active curve) at those years. Mirrors TS `calibratePositionsToMark`.
+pub fn calibrate_positions_to_mark(
+    positions: &[OptionPosition],
+    input: &CalibratePositionsToMarkInput,
+) -> OptionResult<Vec<OptionPosition>> {
+    let curve: Vec<RiskFreeRatePoint> = match &input.rate_curve {
+        Some(points) => {
+            if points.len() < 2 {
+                return Err(invalid("rate_curve must contain at least two points"));
+            }
+            let mut previous_years = f64::NEG_INFINITY;
+            for point in points {
+                if !point.years.is_finite() || point.years <= previous_years {
+                    return Err(invalid(format!(
+                        "rate_curve years must be finite and strictly increasing: {}",
+                        point.years
+                    )));
+                }
+                if !point.rate.is_finite() || point.rate <= 0.0 || point.rate >= 1.0 {
+                    return Err(invalid(format!(
+                        "rate_curve rate must be in (0, 1): {}",
+                        point.rate
+                    )));
+                }
+                previous_years = point.years;
+            }
+            points
+                .iter()
+                .map(|point| RiskFreeRatePoint {
+                    years: point.years,
+                    rate: point.rate,
+                })
+                .collect()
+        }
+        None => active_curve().to_vec(),
+    };
+    let evaluation_time = input.evaluation_time.trim();
+    Ok(positions
+        .iter()
+        .map(|position| {
+            let Some(target) = calibration_target(position) else {
+                return position.clone();
+            };
+            let Some(contract) = contract::parse_occ_symbol(position.occ_symbol()) else {
+                return position.clone();
+            };
+            if expiration::close(&contract.expiration_date).is_err() {
+                return position.clone();
+            }
+            let years = expiration::years(&contract.expiration_date, Some(evaluation_time), None);
+            let implied_volatility = pricing::calibrate_iv_to_mark(&CalibrateIvToMarkInput {
+                spot: calibration_spot(position, input.underlying_price),
+                strike: contract.strike,
+                years,
+                rate: rate_on_curve(&curve, years),
+                option_right: contract.option_right.clone(),
+                mark: target,
+                fallback_iv: position.snapshot.implied_volatility,
+            });
+            let mut calibrated = position.clone();
+            calibrated.snapshot.implied_volatility = implied_volatility;
+            calibrated
+        })
+        .collect())
 }

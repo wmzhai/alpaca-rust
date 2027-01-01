@@ -6,7 +6,6 @@
 ## Main Types and Helpers
 
 - `AlpacaData`
-- `AlpacaDataConfig`
 - `CacheStats`
 - `OptionPricingReference`
 - `ResolvedOptionStratPositions`

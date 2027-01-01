@@ -1,0 +1,205 @@
+{
+  "fixture": "calibrate-iv-to-mark",
+  "notes": "IV solved against the mark with the default model (Bjerksund-Stensland 2002) at dividend yield 0. Legs take the two-sided mid, else a positive mark, else keep the provider IV.",
+  "cases": [
+    {
+      "id": "call-solves-mark",
+      "api": "pricing.calibrate_iv_to_mark",
+      "input": {
+        "spot": 100,
+        "strike": 105,
+        "years": 0.25,
+        "rate": 0.042,
+        "option_right": "call",
+        "mark": 2.35,
+        "fallback_iv": 0.2
+      },
+      "expected": { "value": 0.19691406250000001 },
+      "tolerance": 1e-06
+    },
+    {
+      "id": "american-put-solves-mark",
+      "api": "pricing.calibrate_iv_to_mark",
+      "input": {
+        "spot": 100,
+        "strike": 95,
+        "years": 0.5,
+        "rate": 0.042,
+        "option_right": "put",
+        "mark": 2.1,
+        "fallback_iv": 0.25
+      },
+      "expected": { "value": 0.173736572265625 },
+      "tolerance": 1e-06
+    },
+    {
+      "id": "fallback-already-prices-mark",
+      "api": "pricing.calibrate_iv_to_mark",
+      "input": {
+        "spot": 100,
+        "strike": 100,
+        "years": 0.25,
+        "rate": 0.042,
+        "option_right": "call",
+        "mark": 4.511017531214549,
+        "fallback_iv": 0.2
+      },
+      "expected": { "value": 0.2 },
+      "tolerance": 1e-06
+    },
+    {
+      "id": "mark-at-or-below-intrinsic-keeps-fallback",
+      "api": "pricing.calibrate_iv_to_mark",
+      "input": {
+        "spot": 110,
+        "strike": 100,
+        "years": 0.25,
+        "rate": 0.042,
+        "option_right": "call",
+        "mark": 9.5,
+        "fallback_iv": 0.31
+      },
+      "expected": { "value": 0.31 },
+      "tolerance": 1e-06
+    },
+    {
+      "id": "expired-leg-keeps-fallback",
+      "api": "pricing.calibrate_iv_to_mark",
+      "input": {
+        "spot": 100,
+        "strike": 100,
+        "years": 0,
+        "rate": 0.042,
+        "option_right": "put",
+        "mark": 1.2,
+        "fallback_iv": 0.4
+      },
+      "expected": { "value": 0.4 },
+      "tolerance": 1e-06
+    },
+    {
+      "id": "unbracketable-without-fallback-is-null",
+      "api": "pricing.calibrate_iv_to_mark",
+      "input": {
+        "spot": 100,
+        "strike": 90,
+        "years": 0.25,
+        "rate": 0.042,
+        "option_right": "put",
+        "mark": 0,
+        "fallback_iv": null
+      },
+      "expected": { "value": null },
+      "tolerance": 1e-06
+    },
+    {
+      "id": "solves-without-fallback",
+      "api": "pricing.calibrate_iv_to_mark",
+      "input": {
+        "spot": 100,
+        "strike": 90,
+        "years": 0.25,
+        "rate": 0.042,
+        "option_right": "put",
+        "mark": 0.85,
+        "fallback_iv": null
+      },
+      "expected": { "value": 0.2257080078125 },
+      "tolerance": 1e-06
+    },
+    {
+      "id": "huge-mark-caps-at-max-search-then-falls-back",
+      "api": "pricing.calibrate_iv_to_mark",
+      "input": {
+        "spot": 100,
+        "strike": 100,
+        "years": 0.05,
+        "rate": 0.042,
+        "option_right": "call",
+        "mark": 99,
+        "fallback_iv": 0.3
+      },
+      "expected": { "value": 0.3 },
+      "tolerance": 1e-06
+    },
+    {
+      "id": "positions-use-mid-then-mark-then-provider-iv",
+      "api": "analysis.calibrate_positions_to_mark",
+      "input": {
+        "positions": [
+          {
+            "contract": "SPY250321C00105000",
+            "qty": -1,
+            "avg_cost": "1.00",
+            "leg_type": "shortcall",
+            "snapshot": {
+              "as_of": "2025-02-19 11:00:00",
+              "contract": {
+                "underlying_symbol": "SPY",
+                "expiration_date": "2025-03-21",
+                "strike": 105,
+                "option_right": "call",
+                "occ_symbol": "SPY250321C00105000"
+              },
+              "quote": { "bid": 1.1, "ask": 1.3, "mark": 1.25, "last": null },
+              "greeks": null,
+              "implied_volatility": 0.18,
+              "underlying_price": 100
+            }
+          },
+          {
+            "contract": "SPY250919P00090000",
+            "qty": 1,
+            "avg_cost": "3.00",
+            "leg_type": "longput",
+            "snapshot": {
+              "as_of": "2025-02-19 11:00:00",
+              "contract": {
+                "underlying_symbol": "SPY",
+                "expiration_date": "2025-09-19",
+                "strike": 90,
+                "option_right": "put",
+                "occ_symbol": "SPY250919P00090000"
+              },
+              "quote": { "bid": null, "ask": null, "mark": 3.4, "last": null },
+              "greeks": null,
+              "implied_volatility": 0.24,
+              "underlying_price": 100
+            }
+          },
+          {
+            "contract": "SPY250919C00100000",
+            "qty": 1,
+            "avg_cost": "7.00",
+            "leg_type": "longcall",
+            "snapshot": {
+              "as_of": "2025-02-19 11:00:00",
+              "contract": {
+                "underlying_symbol": "SPY",
+                "expiration_date": "2025-09-19",
+                "strike": 100,
+                "option_right": "call",
+                "occ_symbol": "SPY250919C00100000"
+              },
+              "quote": { "bid": 0, "ask": 7.5, "mark": null, "last": null },
+              "greeks": null,
+              "implied_volatility": 0.21,
+              "underlying_price": 100
+            }
+          }
+        ],
+        "underlying_price": 100,
+        "evaluation_time": "2025-02-19 11:00:00",
+        "rate_curve": [
+          { "years": 0.08333333333333333, "rate": 0.0418 },
+          { "years": 0.25, "rate": 0.042 },
+          { "years": 0.5, "rate": 0.0422 },
+          { "years": 1, "rate": 0.0425 },
+          { "years": 2, "rate": 0.043 }
+        ]
+      },
+      "expected": { "value": [0.25210546875, 0.28086328125, 0.21] },
+      "tolerance": 1e-06
+    }
+  ]
+}

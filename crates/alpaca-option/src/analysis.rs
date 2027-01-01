@@ -1,6 +1,6 @@
 use crate::error::{OptionError, OptionResult};
 use crate::pricing;
-use crate::pricing::greeks_default;
+use crate::pricing::{GreekName, greek_default};
 use crate::types::{
     AssignmentRiskLevel, BlackScholesInput, MoneynessLabel, OptionPosition, OptionRight,
     PositionSide, ShortItmPosition,
@@ -280,16 +280,19 @@ pub fn strike_for_target_delta(
         OptionRight::Call => {
             let mut strike = (spot / strike_step).round() * strike_step;
             while strike < spot * 1.5 + strike_step * 0.5 {
-                let greeks = greeks_default(&BlackScholesInput {
-                    spot,
-                    strike,
-                    years,
-                    rate,
-                    dividend_yield,
-                    volatility,
-                    option_right: OptionRight::Call,
-                })?;
-                if greeks.delta <= target_delta {
+                let delta = greek_default(
+                    &BlackScholesInput {
+                        spot,
+                        strike,
+                        years,
+                        rate,
+                        dividend_yield,
+                        volatility,
+                        option_right: OptionRight::Call,
+                    },
+                    GreekName::Delta,
+                )?;
+                if delta <= target_delta {
                     return Ok(strike);
                 }
                 strike += strike_step;
@@ -298,16 +301,19 @@ pub fn strike_for_target_delta(
         OptionRight::Put => {
             let mut strike = (spot * 0.7 / strike_step).round() * strike_step;
             while strike <= spot * 1.1 + strike_step * 0.5 {
-                let greeks = greeks_default(&BlackScholesInput {
-                    spot,
-                    strike,
-                    years,
-                    rate,
-                    dividend_yield,
-                    volatility,
-                    option_right: OptionRight::Put,
-                })?;
-                if greeks.delta <= target_delta {
+                let delta = greek_default(
+                    &BlackScholesInput {
+                        spot,
+                        strike,
+                        years,
+                        rate,
+                        dividend_yield,
+                        volatility,
+                        option_right: OptionRight::Put,
+                    },
+                    GreekName::Delta,
+                )?;
+                if delta <= target_delta {
                     return Ok(strike);
                 }
                 strike += strike_step;
@@ -322,7 +328,8 @@ pub fn strike_for_target_delta(
 }
 
 pub use crate::strategy_analysis::{
-    analyze_strategy, find_theta_zero, AnalysisSection, BreakEvenSection, DirectedRoot,
+    analyze_strategy, calibrate_positions_to_mark, find_theta_zero, AnalysisSection,
+    BreakEvenSection, CalibratePositionsToMarkInput, DirectedRoot,
     EvaluationRequest, PeakSection, PriceSearch, ProbabilityRequest, ProfitRegion, RangeStatus,
     RateCurvePoint,
     SectionStatus, StrategyAnalysis, StrategyAnalysisInput, StrategyAnalysisOptions,

@@ -318,6 +318,53 @@ Notes:
 - this is the standard input for `option_strategy.strategy_break_even_points(...)`
 - the lower layer owns bracket scanning, root deduplication, and Brent refinement, so higher layers do not maintain parallel scan or bisection implementations
 
+### `PriceSearch`
+
+```text
+{
+  lower_bound: number,
+  upper_bound: number,
+  scan_step?: number,
+  nodes?: number[],
+  tolerance?: number,
+  max_iterations?: integer,
+  max_samples?: integer,
+  implied_move?: number,
+  samples?: integer
+}
+```
+
+Notes:
+
+- `implied_move` (one-sigma price move, finite and non-negative) switches the break-even / peak / probability window to `profit_loss_scan_window`; `curve` keeps `[lower_bound, upper_bound]`
+- `samples` (at least 2, default 500) is the size of the shared PnL scan; `scan_step` only drives `curve`
+
+### `CalibrateIvToMarkInput`
+
+```text
+{
+  spot: number,
+  strike: number,
+  years: number,
+  rate: number,
+  option_right: OptionRight,
+  mark: number,
+  fallback_iv: number | null
+}
+```
+
+TS uses camelCase field names (`optionRight`, `fallbackIv`).
+
+### `CalibratePositionsToMarkInput`
+
+```text
+{
+  underlying_price: number,
+  evaluation_time: NyTimestampString,
+  rate_curve?: RiskFreeRatePoint[] | null
+}
+```
+
 ### `ExecutionSnapshot`
 
 ```text

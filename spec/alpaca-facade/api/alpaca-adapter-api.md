@@ -73,7 +73,7 @@ provider values.
 
 | API | Returns | Semantics |
 | --- | --- | --- |
-| `map_snapshot(occ_symbol, snapshot, underlying_price?, dividend_yield?)` | `OptionSnapshot` | maps a single Alpaca `Snapshot` into a core `OptionSnapshot` |
+| `map_snapshot(occ_symbol, snapshot, underlying_price?)` | `OptionSnapshot` | maps a single Alpaca `Snapshot` into a core `OptionSnapshot` |
 
 Current behavior:
 
@@ -81,8 +81,9 @@ Current behavior:
 - if `snapshot.timestamp()` is missing, `as_of` falls back to the current New York timestamp
 - provider timestamps are normalized into `YYYY-MM-DD HH:MM:SS`
 - bid, ask, mark, and last converge into `OptionQuote`
-- during regular session, valid provider IV/Greeks are preserved
-- outside regular session, provider IV/Greeks are ignored even when they look valid; IV is inverted from bid/ask mid and the IV-calculation spot, then Greeks are computed at that same close-state spot
+- IV is calibrated with `alpaca_option::pricing::calibrate_iv_to_mark`: the default model with dividend yield 0 and the installed risk-free curve rate must reproduce the two-sided bid/ask mid (or the mark when one side is missing); Greeks are then recomputed from that IV with dividend yield 0
+- during regular session, valid provider IV is the calibration fallback, and valid provider IV/Greeks are kept unchanged when the quote has no positive price
+- outside regular session, provider IV/Greeks are ignored even when they look valid; IV is calibrated against the IV-calculation spot with no provider fallback, then Greeks are computed at that same close-state spot
 - regular-session repair evaluates at the option snapshot timestamp
 - non-regular-session inversion evaluates at the last completed trading date at `16:00:00`
 - `map_snapshot(...)` and `map_snapshots(...)` treat a caller price as the IV-calculation / snapshot spot
@@ -93,7 +94,7 @@ Current behavior:
 
 | API | Returns | Semantics |
 | --- | --- | --- |
-| `map_snapshot_with_pricing_reference(occ_symbol, snapshot, pricing_reference?, dividend_yield?)` | `OptionSnapshot` | maps a single Alpaca `Snapshot` using an explicit pricing reference |
+| `map_snapshot_with_pricing_reference(occ_symbol, snapshot, pricing_reference?)` | `OptionSnapshot` | maps a single Alpaca `Snapshot` using an explicit pricing reference |
 
 Current behavior:
 
@@ -105,7 +106,7 @@ Current behavior:
 
 | API | Returns | Semantics |
 | --- | --- | --- |
-| `map_snapshots(snapshots, underlying_prices?, dividend_yield?)` | `OptionSnapshot[]` | batch-maps a provider snapshot map |
+| `map_snapshots(snapshots, underlying_prices?)` | `OptionSnapshot[]` | batch-maps a provider snapshot map |
 
 Current behavior:
 
@@ -118,7 +119,7 @@ Current behavior:
 
 | API | Returns | Semantics |
 | --- | --- | --- |
-| `map_snapshots_with_pricing_references(snapshots, pricing_references?, dividend_yield?)` | `OptionSnapshot[]` | batch-maps provider snapshots using explicit per-contract pricing references |
+| `map_snapshots_with_pricing_references(snapshots, pricing_references?)` | `OptionSnapshot[]` | batch-maps provider snapshots using explicit per-contract pricing references |
 
 Current behavior:
 
@@ -146,9 +147,9 @@ Current behavior:
 
 | API | Returns | Semantics |
 | --- | --- | --- |
-| `map_live_snapshots(snapshots, latest_prices?, iv_prices?, dividend_yield?)` | `OptionSnapshot[]` | pure batch mapping from provider snapshots and already loaded two-price references |
-| `map_live_snapshots_from_client(client, snapshots, known_latest_prices?, dividend_yield?)` | `OptionSnapshot[]` | fetches latest stock snapshots and IV-calculation prices, then maps |
-| `AlpacaData::map_live_snapshots(snapshots, known_prices?, dividend_yield?)` | `OptionSnapshot[]` | cache-backed two-price fetch and mapping; `known_prices` are latest only |
+| `map_live_snapshots(snapshots, latest_prices?, iv_prices?)` | `OptionSnapshot[]` | pure batch mapping from provider snapshots and already loaded two-price references |
+| `map_live_snapshots_from_client(client, snapshots, known_latest_prices?)` | `OptionSnapshot[]` | fetches latest stock snapshots and IV-calculation prices, then maps |
+| `AlpacaData::map_live_snapshots(snapshots, known_prices?)` | `OptionSnapshot[]` | cache-backed two-price fetch and mapping; `known_prices` are latest only |
 
 Current behavior:
 

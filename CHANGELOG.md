@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## v0.35.15 - 2027-01-01
+
+- Add shared OptionStrat-caliber implied volatility calibration (`pricing::calibrate_iv_to_mark` / `pricing.calibrateIvToMark` and `analysis::calibrate_positions_to_mark` / `analysis.calibratePositionsToMark`) in both Rust and TypeScript `alpaca-option`: solves for IV against two-sided mid (or mark) under the default American model with `dividend_yield = 0` and the active/provided treasury curve, prioritizing each leg's quote-aligned `snapshot.underlying_price` and falling back to provider IV when unbracketable, with matching parity fixtures and spec docs.
+- Accelerate `alpaca-option` strategy analysis in Rust and TypeScript: introduce single-Greek evaluation (`pricing::GreekName`, `pricing::greek_default`, `OptionStrategy::greek_at`), switch `theta_zero`, directional peak search, and target-delta strike lookup away from full 5-Greek finite differences, replace delta-based turning-point scans with a shared single-pass PnL-only characteristics scan (`break_even` / `peak` / `probability`) supporting `PriceSearch::{implied_move, samples}` (`profit_loss_scan_window` is now public), use exact knot linear interpolation for fully expired books, and memoize per-leg values within each `analyze_strategy` call.
+- Standardize `alpaca-facade` snapshot and option-chain mapping on `dividend_yield = 0` using `pricing::calibrate_iv_to_mark`: remove `AlpacaDataConfig` and all `dividend_yield` parameters from `map_snapshot*`, `map_live_snapshots*`, `live_option_chain*`, and `apply_optionstrat_premium_model`, updating facade docs, spec, and tests.
+
 ## v0.35.14 - 2026-12-28
 
 - Add fractional equity order support in `alpaca-trade`: change `SubmitOrderRequest::Simple.qty`, `SubmitOrderRequest::simple`, and `CreateRequest::simple` from `i32` to `Decimal`; force cancel-and-recreate transitions in `is_replace_compatible` when fractional quantities or `extended_hours` flags differ; tighten `CreateRequest::validate` for fractional/notional/MLEG order shapes; stop `WaitFor::Filled` early on failed-terminal statuses; add `AssetAttribute::HasOptionsExtendedHours` and `#[serde(other)] Unknown` for forward-compatible asset deserialization; and add a live Paper API fractional equity lifecycle contract test.

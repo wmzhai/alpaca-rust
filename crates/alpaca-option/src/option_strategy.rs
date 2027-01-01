@@ -2032,6 +2032,106 @@ impl OptionStrategy {
         Self::position_totals_for(&self.positions, self.qty)
     }
 
+    /// One model Greek at `underlying_price`, equal to the matching `greeks_at` field
+    /// (delta includes stock) while pricing only the bumps that Greek needs.
+    pub fn greek_at(&self, underlying_price: f64, name: pricing::GreekName) -> OptionResult<f64> {
+        if self.valuation_cache_current() && !self.valuation.0.follows_positions {
+            if name == pricing::GreekName::Delta {
+                return self.delta_at(underlying_price);
+            }
+            return Err(OptionError::new(
+                "valuation_only_strategy",
+                "prepare_valuation stores no positions; use delta_at for model delta",
+            ));
+        }
+        ensure_positive(
+            "invalid_strategy_payoff_input",
+            "underlying_price",
+            underlying_price,
+        )?;
+        let mut total = 0.0;
+        for position in &self.positions {
+            let option_right = Self::prepared_option_right(position)?;
+            let strike = Self::prepared_strike(position)?;
+            let years = Self::prepared_years(position)?;
+            let greek = if years <= 0.0 {
+                let greeks = Self::expiry_intrinsic_greeks(underlying_price, strike, &option_right);
+                match name {
+                    pricing::GreekName::Delta => greeks.delta,
+                    pricing::GreekName::Gamma => greeks.gamma,
+                    pricing::GreekName::Vega => greeks.vega,
+                    pricing::GreekName::Theta => greeks.theta,
+                    pricing::GreekName::Rho => greeks.rho,
+                }
+            } else {
+                pricing::greek_default(
+                    &crate::BlackScholesInput {
+                        spot: underlying_price,
+                        strike,
+                        years,
+                        rate: rate::rate_on_curve(&self.rate_curve, years),
+                        dividend_yield: self.dividend_yield,
+                        volatility: Self::prepared_implied_volatility(position)?,
+                        option_right,
+                    },
+                    name,
+                )?
+            };
+            total += greek * f64::from(position.qty) * CONTRACT_MULTIPLIER;
+        }
+        total *= f64::from(self.qty);
+        if name == pricing::GreekName::Delta {
+            total += f64::from(self.stock_qty);
+        }
+        Ok(total)
+    }
+
+    /// Number of option legs `leg_value_at` can price.
+    pub(crate) fn leg_count(&self) -> usize {
+        if self.valuation_cache_current() {
+            self.valuation.0.legs.len()
+        } else {
+            self.positions.len()
+        }
+    }
+
+    /// Per-contract value times signed leg qty times the contract multiplier for leg `index`,
+    /// the exact term `mark_value_at` sums before scaling by `qty`.
+    pub(crate) fn leg_value_at(&self, index: usize, underlying_price: f64) -> OptionResult<f64> {
+        if self.valuation_cache_current() {
+            let leg = &self.valuation.0.legs[index];
+            return Ok(leg.model.price(underlying_price)? * leg.qty * CONTRACT_MULTIPLIER);
+        }
+        let position = &self.positions[index];
+        let option_right = Self::prepared_option_right(position)?;
+        let strike = Self::prepared_strike(position)?;
+        let years = Self::prepared_years(position)?;
+        let option_value = if years <= 0.0 {
+            pricing::intrinsic_value(underlying_price, strike, option_right.as_str())?
+        } else {
+            pricing::price_default(&crate::BlackScholesInput {
+                spot: underlying_price,
+                strike,
+                years,
+                rate: rate::rate_on_curve(&self.rate_curve, years),
+                dividend_yield: self.dividend_yield,
+                volatility: Self::prepared_implied_volatility(position)?,
+                option_right,
+            })?
+        };
+        Ok(option_value * f64::from(position.qty) * CONTRACT_MULTIPLIER)
+    }
+
+    /// The amount `pnl_at` subtracts from `mark_value_at`.
+    pub(crate) fn entry_value_f64(&self) -> f64 {
+        self.effective_entry_cost().to_f64().unwrap_or(0.0)
+    }
+
+    /// Stock value term of `mark_value_at`.
+    pub(crate) fn stock_value_f64(&self, underlying_price: f64) -> f64 {
+        self.stock_value_at_f64(underlying_price)
+    }
+
     pub fn aggregate_model_greeks(
         positions: &[OptionPosition],
         underlying_price: f64,

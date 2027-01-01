@@ -260,6 +260,203 @@ export function impliedVolatilityBlackScholes(input: BlackScholesImpliedVolatili
   );
 }
 
+export type CalibrateIvToMarkInput = {
+  spot: number;
+  strike: number;
+  years: number;
+  rate: number;
+  optionRight: OptionRight;
+  mark: number;
+  fallbackIv: number | null;
+};
+
+const MIN_CALIBRATION_VOL = 0.005;
+const MAX_CALIBRATION_VOL = 5.0;
+const CALIBRATION_PRICE_TOLERANCE = 1e-4;
+const CALIBRATION_BISECTION_STEPS = 40;
+const MAX_CALIBRATED_IV_ENTRIES = 2048;
+const CALIBRATION_FALLBACK_SEEDS = [0.25, 0.5, 0.15, 1.0, 0.08, 2.0] as const;
+
+const calibratedIvCache = new Map<string, number | null>();
+
+function cacheCalibratedIv(key: string, value: number | null): number | null {
+  if (calibratedIvCache.size >= MAX_CALIBRATED_IV_ENTRIES) {
+    const oldest = calibratedIvCache.keys().next().value;
+    if (oldest !== undefined) {
+      calibratedIvCache.delete(oldest);
+    }
+  }
+  calibratedIvCache.set(key, value);
+  return value;
+}
+
+function calibrationPrice(input: CalibrateIvToMarkInput, volatility: number): number | null {
+  try {
+    const value = priceDefault({
+      spot: input.spot,
+      strike: input.strike,
+      years: input.years,
+      rate: input.rate,
+      dividendYield: 0,
+      volatility,
+      optionRight: input.optionRight,
+    });
+    return Number.isFinite(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function solveIvToMark(input: CalibrateIvToMarkInput): number | null {
+  const { mark, fallbackIv } = input;
+  const priceAt = (volatility: number) => calibrationPrice(input, volatility);
+
+  if (fallbackIv != null && fallbackIv > 0) {
+    const theo = priceAt(fallbackIv);
+    if (theo != null && Math.abs(theo - mark) <= CALIBRATION_PRICE_TOLERANCE) {
+      return fallbackIv;
+    }
+  }
+
+  const intrinsic = intrinsicValue(input.spot, input.strike, input.optionRight);
+  if (mark <= intrinsic + CALIBRATION_PRICE_TOLERANCE) {
+    return fallbackIv;
+  }
+
+  let seed: number | null = null;
+  let seedPrice: number | null = null;
+  const candidateSeeds = fallbackIv != null && fallbackIv >= MIN_CALIBRATION_VOL && fallbackIv <= MAX_CALIBRATION_VOL
+    ? [fallbackIv, ...CALIBRATION_FALLBACK_SEEDS]
+    : [...CALIBRATION_FALLBACK_SEEDS];
+  for (const candidate of candidateSeeds) {
+    const value = priceAt(candidate);
+    if (value != null) {
+      seed = candidate;
+      seedPrice = value;
+      break;
+    }
+  }
+  if (seed == null || seedPrice == null) {
+    return fallbackIv;
+  }
+
+  let lo = seed;
+  let loDiff = seedPrice - mark;
+  let hi = seed;
+  let hiDiff = loDiff;
+
+  if (loDiff > 0) {
+    for (let step = 0; step < 16 && lo > MIN_CALIBRATION_VOL; step += 1) {
+      const next = Math.max(MIN_CALIBRATION_VOL, lo * 0.6);
+      const nextPrice = priceAt(next);
+      if (nextPrice == null) {
+        // Bjerksund-Stensland can overflow deep in the money at very low volatility.
+        // Probe toward `lo` for a finite lower bracket.
+        let bad = next;
+        let good = lo;
+        for (let probe = 0; probe < 5; probe += 1) {
+          const midProbe = (bad + good) / 2;
+          const probePrice = priceAt(midProbe);
+          if (probePrice == null) {
+            bad = midProbe;
+          } else {
+            good = midProbe;
+            lo = midProbe;
+            loDiff = probePrice - mark;
+            if (loDiff <= 0) {
+              break;
+            }
+          }
+        }
+        break;
+      }
+      hi = lo;
+      hiDiff = loDiff;
+      lo = next;
+      loDiff = nextPrice - mark;
+      if (loDiff <= 0) {
+        break;
+      }
+    }
+  } else if (hiDiff < 0) {
+    for (let step = 0; step < 16 && hi < MAX_CALIBRATION_VOL; step += 1) {
+      const next = Math.min(MAX_CALIBRATION_VOL, hi * 1.8);
+      const nextPrice = priceAt(next);
+      if (nextPrice == null) {
+        break;
+      }
+      lo = hi;
+      loDiff = hiDiff;
+      hi = next;
+      hiDiff = nextPrice - mark;
+      if (hiDiff >= 0) {
+        break;
+      }
+    }
+  }
+
+  if (loDiff > 0 || hiDiff < 0) {
+    return fallbackIv;
+  }
+  if (Math.abs(loDiff) <= CALIBRATION_PRICE_TOLERANCE) {
+    return lo;
+  }
+  if (Math.abs(hiDiff) <= CALIBRATION_PRICE_TOLERANCE) {
+    return hi;
+  }
+
+  for (let iter = 0; iter < CALIBRATION_BISECTION_STEPS; iter += 1) {
+    const midVol = (lo + hi) / 2;
+    const midPrice = priceAt(midVol);
+    if (midPrice == null) {
+      lo = midVol;
+      continue;
+    }
+    const diff = midPrice - mark;
+    if (Math.abs(diff) <= CALIBRATION_PRICE_TOLERANCE || hi - lo <= 1e-6) {
+      return midVol;
+    }
+    if (diff > 0) {
+      hi = midVol;
+    } else {
+      lo = midVol;
+    }
+  }
+  return (lo + hi) / 2;
+}
+
+/**
+ * Implied volatility that makes the default model (`priceDefault`, dividend yield 0)
+ * reproduce `mark` within 1e-4.
+ *
+ * Returns `fallbackIv` when it already prices within tolerance, when the mark cannot be
+ * bracketed (at or below intrinsic, non-finite or non-positive inputs, `years <= 0`),
+ * or when no finite model price is found. Results are memoized in a bounded FIFO cache.
+ */
+export function calibrateIvToMark(input: CalibrateIvToMarkInput): number | null {
+  const { spot, strike, years, rate, mark, fallbackIv } = input;
+  if (
+    !Number.isFinite(spot)
+    || !(spot > 0)
+    || !Number.isFinite(strike)
+    || !(strike > 0)
+    || !Number.isFinite(mark)
+    || !(mark > 0)
+    || !Number.isFinite(years)
+    || !(years > 0)
+    || !Number.isFinite(rate)
+    || (input.optionRight !== 'call' && input.optionRight !== 'put')
+  ) {
+    return fallbackIv;
+  }
+  const key = `${input.optionRight}|${strike}|${years}|${rate}|${spot}|${mark}|${fallbackIv}`;
+  const cached = calibratedIvCache.get(key);
+  if (cached !== undefined) {
+    return cached;
+  }
+  return cacheCalibratedIv(key, solveIvToMark(input));
+}
+
 export function impliedVolatilityFromPrice(input: BlackScholesImpliedVolatilityInput): number {
   ensureFinite('targetPrice', input.targetPrice);
   validateBlackScholesInput({ ...input, volatility: 0.2 });

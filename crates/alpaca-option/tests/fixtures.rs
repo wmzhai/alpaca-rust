@@ -92,6 +92,7 @@ fn fixture_requires_explicit_rate(api: &str) -> bool {
             | "math.black76_price"
             | "math.geometric_asian.price"
             | "pricing.black_scholes_put_call_parity"
+            | "pricing.calibrate_iv_to_mark"
             | "pricing.greeks_black_scholes"
             | "pricing.implied_volatility_from_price"
             | "pricing.price_black_scholes"
@@ -629,6 +630,26 @@ fn run_case(case: &Value) -> Value {
         )
         .unwrap(),
         "pricing.black_scholes_put_call_parity" => black_scholes_put_call_parity(input),
+        "pricing.calibrate_iv_to_mark" => serde_json::to_value(pricing::calibrate_iv_to_mark(
+            &serde_json::from_value::<pricing::CalibrateIvToMarkInput>(input.clone()).unwrap(),
+        ))
+        .unwrap(),
+        "analysis.calibrate_positions_to_mark" => {
+            let positions =
+                serde_json::from_value::<Vec<OptionPosition>>(input.get("positions").unwrap().clone())
+                    .unwrap();
+            let options =
+                serde_json::from_value::<analysis::CalibratePositionsToMarkInput>(input.clone())
+                    .unwrap();
+            serde_json::to_value(
+                analysis::calibrate_positions_to_mark(&positions, &options)
+                    .unwrap()
+                    .iter()
+                    .map(|position| position.snapshot.implied_volatility)
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap()
+        }
         "math.black76_price" => serde_json::to_value(
             math::black76::price(
                 input.get("forward").unwrap().as_f64().unwrap(),

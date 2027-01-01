@@ -47,26 +47,12 @@ pub struct CacheStats {
     pub bars_updated_at: HashMap<String, String>,
 }
 
-#[derive(Debug, Clone)]
-pub struct AlpacaDataConfig {
-    pub dividend_yield: f64,
-}
-
-impl Default for AlpacaDataConfig {
-    fn default() -> Self {
-        Self {
-            dividend_yield: 0.0,
-        }
-    }
-}
-
 pub async fn live_option_chain(
     client: &Client,
     request: ChainRequest,
     underlying_price: Option<Decimal>,
-    dividend_yield: Option<f64>,
 ) -> Result<OptionChain> {
-    live_option_chain_priced(client, request, underlying_price, None, dividend_yield).await
+    live_option_chain_priced(client, request, underlying_price, None).await
 }
 
 /// `iv_underlying_price` must already come from `get_prices_for_iv_calculation`.
@@ -77,16 +63,8 @@ pub async fn live_option_chain_with_iv_price(
     request: ChainRequest,
     underlying_price: Option<Decimal>,
     iv_underlying_price: Option<Decimal>,
-    dividend_yield: Option<f64>,
 ) -> Result<OptionChain> {
-    live_option_chain_priced(
-        client,
-        request,
-        underlying_price,
-        iv_underlying_price,
-        dividend_yield,
-    )
-    .await
+    live_option_chain_priced(client, request, underlying_price, iv_underlying_price).await
 }
 
 /// Same as `live_option_chain_with_iv_price`, with the close price supplied as `f64`.
@@ -94,10 +72,9 @@ pub async fn live_option_chain_with_close_price(
     client: &Client,
     request: ChainRequest,
     close_price: f64,
-    dividend_yield: Option<f64>,
 ) -> Result<OptionChain> {
     let price = Decimal::from_f64_retain(close_price).filter(|price| *price > Decimal::ZERO);
-    live_option_chain_priced(client, request, price, price, dividend_yield).await
+    live_option_chain_priced(client, request, price, price).await
 }
 
 async fn live_option_chain_priced(
@@ -105,7 +82,6 @@ async fn live_option_chain_priced(
     request: ChainRequest,
     underlying_price: Option<Decimal>,
     iv_underlying_price: Option<Decimal>,
-    dividend_yield: Option<f64>,
 ) -> Result<OptionChain> {
     let underlying_symbol = request.underlying_symbol.clone();
     let response = client
@@ -129,7 +105,6 @@ async fn live_option_chain_priced(
         &response.snapshots,
         (!latest.is_empty()).then_some(&latest),
         (!iv_prices.is_empty()).then_some(&iv_prices),
-        dividend_yield,
     )
     .await?;
     let as_of = snapshots
@@ -307,9 +282,8 @@ pub async fn map_live_snapshots_from_client(
     client: &Client,
     snapshots: &HashMap<String, ProviderOptionSnapshot>,
     known_prices: Option<&HashMap<String, Decimal>>,
-    dividend_yield: Option<f64>,
 ) -> Result<Vec<OptionSnapshot>> {
-    map_live_snapshots_with_prices(client, snapshots, known_prices, None, dividend_yield).await
+    map_live_snapshots_with_prices(client, snapshots, known_prices, None).await
 }
 
 async fn map_live_snapshots_with_prices(
@@ -317,7 +291,6 @@ async fn map_live_snapshots_with_prices(
     snapshots: &HashMap<String, ProviderOptionSnapshot>,
     latest_prices: Option<&HashMap<String, Decimal>>,
     iv_prices: Option<&HashMap<String, Decimal>>,
-    dividend_yield: Option<f64>,
 ) -> Result<Vec<OptionSnapshot>> {
     let now = clock::now();
     let symbols = underlying_display_symbols(snapshots);
@@ -331,7 +304,6 @@ async fn map_live_snapshots_with_prices(
     map_snapshots_with_pricing_references(
         snapshots,
         (!pricing_references.is_empty()).then_some(&pricing_references),
-        dividend_yield,
     )
     .context("failed to map option snapshots into alpaca-option models")
 }
@@ -453,7 +425,6 @@ impl BarsWindow {
 /// cache primitives.
 pub struct AlpacaData {
     pub raw: CachedClient,
-    config: AlpacaDataConfig,
     stock_operations: Mutex<()>,
     stocks: RwLock<StockCache>,
     option_operations: Mutex<()>,
@@ -462,10 +433,9 @@ pub struct AlpacaData {
 
 impl AlpacaData {
     #[must_use]
-    pub fn with_raw(raw: CachedClient, config: AlpacaDataConfig) -> Self {
+    pub fn with_raw(raw: CachedClient) -> Self {
         Self {
             raw,
-            config,
             stock_operations: Mutex::new(()),
             stocks: RwLock::new(StockCache::default()),
             option_operations: Mutex::new(()),
@@ -539,10 +509,6 @@ impl AlpacaData {
             }
         }
         normalized
-    }
-
-    fn option_pricing_inputs(&self) -> f64 {
-        self.config.dividend_yield
     }
 
     fn bars_start(window: BarsWindow) -> String {
@@ -698,11 +664,9 @@ impl AlpacaData {
         let pricing_references = self
             .iv_calculation_pricing_references(&raw_snapshots)
             .await?;
-        let dividend_yield = self.option_pricing_inputs();
         let snapshots = map_snapshots_with_pricing_references(
             &raw_snapshots,
             Some(&pricing_references),
-            Some(dividend_yield),
         )?
         .into_iter()
         .map(|snapshot| (snapshot.contract.occ_symbol.clone(), snapshot))
@@ -723,7 +687,6 @@ impl AlpacaData {
                 &mut snapshot,
                 leg.premium_per_contract,
                 pricing_references.get(&leg.contract.occ_symbol),
-                Some(dividend_yield),
             )?;
             let avg_cost = leg.premium_per_contract.unwrap_or_else(|| snapshot.price());
 
@@ -1067,10 +1030,8 @@ impl AlpacaData {
             return Ok(HashMap::new());
         }
 
-        let dividend_yield = self.option_pricing_inputs();
-
         Ok(self
-            .map_live_snapshots(&snapshots, None, Some(dividend_yield))
+            .map_live_snapshots(&snapshots, None)
             .await?
             .into_iter()
             .map(|snapshot| {
@@ -1086,9 +1047,8 @@ impl AlpacaData {
         &self,
         snapshots: &HashMap<String, alpaca_data::options::Snapshot>,
         known_prices: Option<&HashMap<String, Decimal>>,
-        dividend_yield: Option<f64>,
     ) -> Result<Vec<OptionSnapshot>> {
-        map_live_snapshots_from_client(self.sdk(), snapshots, known_prices, dividend_yield).await
+        map_live_snapshots_from_client(self.sdk(), snapshots, known_prices).await
     }
 
     fn compose_stats(raw: RawCacheStats, stocks: &StockCache, options: &OptionCache) -> CacheStats {

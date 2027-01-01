@@ -120,12 +120,12 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```rust
 use alpaca_data::cache::CachedClient;
 use alpaca_data::Client;
-use alpaca_facade::{AlpacaData, AlpacaDataConfig};
+use alpaca_facade::AlpacaData;
 
 let raw = Client::builder()
     .credentials_from_env()?
     .build()?;
-let facade = AlpacaData::with_raw(CachedClient::new(raw), AlpacaDataConfig::default());
+let facade = AlpacaData::with_raw(CachedClient::new(raw));
 # let _ = facade;
 # Ok::<(), alpaca_data::Error>(())
 ```

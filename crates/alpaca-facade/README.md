@@ -6,7 +6,6 @@ lower-level `alpaca-rust` crates.
 Current public surface:
 
 - `AlpacaData` for cache-first raw market-data access plus option enrichment
-- `AlpacaDataConfig` for facade-level pricing assumptions such as dividend yield
 - bridge helpers such as `map_snapshot`, `map_live_snapshots`, and
   `resolve_positions_from_optionstrat_url`
 

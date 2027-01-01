@@ -197,7 +197,7 @@
             { "at": 87, "direction": 1 },
             { "at": 113, "direction": -1 }
           ],
-          "touches": [87, 113],
+          "touches": [],
           "profit_regions": [
             { "lower": 87, "upper": 113, "lower_is_window": false, "upper_is_window": false }
           ],
@@ -914,14 +914,14 @@
         "greeks_status": "not_requested",
         "break_even": {
           "points": [
-            { "at": 101.22973212221842, "direction": 1 },
-            { "at": 101.64163591539098, "direction": -1 }
+            { "at": 101.22973187891898, "direction": 1 },
+            { "at": 101.64163585655197, "direction": -1 }
           ],
           "touches": [],
           "profit_regions": [
             {
-              "lower": 101.22973212221842,
-              "upper": 101.64163591539098,
+              "lower": 101.22973187891898,
+              "upper": 101.64163585655197,
               "lower_is_window": false,
               "upper_is_window": false
             }
@@ -936,14 +936,14 @@
         "curve": null,
         "curve_status": "not_requested",
         "peak": {
-          "spot": 101.435046169577,
-          "pnl": 8.518274981506693,
+          "spot": 101.43454442760031,
+          "pnl": 8.51822471871128,
           "at_boundary": false,
           "window_limited": true,
           "non_positive": false
         },
         "peak_status": "ok",
-        "probability": 0.02738856103065801,
+        "probability": 0.027388573508892122,
         "probability_status": "ok",
         "theta_zero": null,
         "theta_zero_status": "not_requested"
@@ -1206,6 +1206,330 @@
         "theta_zero_status": "not_requested"
       },
       "tolerance": 1e-9
+    },
+    {
+      "id": "implied-move-window-at-short-expiry",
+      "api": "analysis.analyze_strategy",
+      "input": {
+        "analysis": {
+          "positions": [
+            {
+              "contract": "SPY250919C00080000",
+              "qty": 1,
+              "avg_cost": "23.50",
+              "leg_type": "longcall",
+              "snapshot": {
+                "as_of": "2025-02-19 11:00:00",
+                "contract": {
+                  "underlying_symbol": "SPY",
+                  "expiration_date": "2025-09-19",
+                  "strike": 80,
+                  "option_right": "call",
+                  "occ_symbol": "SPY250919C00080000"
+                },
+                "quote": { "bid": null, "ask": null, "mark": null, "last": null },
+                "greeks": null,
+                "implied_volatility": 0.28,
+                "underlying_price": 100
+              }
+            },
+            {
+              "contract": "SPY250321C00108000",
+              "qty": -1,
+              "avg_cost": "0.60",
+              "leg_type": "shortcall",
+              "snapshot": {
+                "as_of": "2025-02-19 11:00:00",
+                "contract": {
+                  "underlying_symbol": "SPY",
+                  "expiration_date": "2025-03-21",
+                  "strike": 108,
+                  "option_right": "call",
+                  "occ_symbol": "SPY250321C00108000"
+                },
+                "quote": { "bid": null, "ask": null, "mark": null, "last": null },
+                "greeks": null,
+                "implied_volatility": 0.22,
+                "underlying_price": 100
+              }
+            }
+          ],
+          "qty": 2,
+          "underlying_price": 100,
+          "evaluation_time": "2025-03-21 16:00:00",
+          "dividend_yield": 0,
+          "rate_curve": [
+            { "years": 0.08333333333333333, "rate": 0.0418 },
+            { "years": 0.25, "rate": 0.042 },
+            { "years": 0.5, "rate": 0.0422 },
+            { "years": 1, "rate": 0.0425 },
+            { "years": 2, "rate": 0.043 }
+          ]
+        },
+        "options": {
+          "sections": ["break_even", "peak", "probability"],
+          "price_search": { "lower_bound": 1, "upper_bound": 300, "scan_step": 1, "implied_move": 8.29 },
+          "probability": { "horizon_days": 30, "volatility": 0.28 }
+        }
+      },
+      "tolerance": 1e-06,
+      "expected": {
+        "cost": "4580.00",
+        "option_cost": "4580.00",
+        "stock_cost": "0.00",
+        "value": null,
+        "value_source": null,
+        "model_value": null,
+        "mid_value": null,
+        "pnl": null,
+        "mark_status": "not_requested",
+        "greeks": null,
+        "greeks_status": "not_requested",
+        "break_even": {
+          "points": [{ "at": 100.35817231271932, "direction": 1 }],
+          "touches": [],
+          "profit_regions": [
+            {
+              "lower": 100.35817231271932,
+              "upper": 141.45,
+              "lower_is_window": false,
+              "upper_is_window": true
+            }
+          ],
+          "range_status": "roots",
+          "lower_truncated": false,
+          "upper_truncated": true,
+          "lower_unbounded": false,
+          "upper_unbounded": false
+        },
+        "break_even_status": "ok",
+        "curve": null,
+        "curve_status": "not_requested",
+        "peak": {
+          "spot": 108,
+          "pnl": 1432.3323283276877,
+          "at_boundary": false,
+          "window_limited": true,
+          "non_positive": false
+        },
+        "peak_status": "ok",
+        "probability": 0.4822372714888019,
+        "probability_status": "ok",
+        "theta_zero": null,
+        "theta_zero_status": "not_requested"
+      }
+    },
+    {
+      "id": "live-diagonal-default-500-samples",
+      "api": "analysis.analyze_strategy",
+      "input": {
+        "analysis": {
+          "positions": [
+            {
+              "contract": "SPY250919C00080000",
+              "qty": 1,
+              "avg_cost": "23.50",
+              "leg_type": "longcall",
+              "snapshot": {
+                "as_of": "2025-02-19 11:00:00",
+                "contract": {
+                  "underlying_symbol": "SPY",
+                  "expiration_date": "2025-09-19",
+                  "strike": 80,
+                  "option_right": "call",
+                  "occ_symbol": "SPY250919C00080000"
+                },
+                "quote": { "bid": null, "ask": null, "mark": null, "last": null },
+                "greeks": null,
+                "implied_volatility": 0.28,
+                "underlying_price": 100
+              }
+            },
+            {
+              "contract": "SPY250321C00108000",
+              "qty": -1,
+              "avg_cost": "0.60",
+              "leg_type": "shortcall",
+              "snapshot": {
+                "as_of": "2025-02-19 11:00:00",
+                "contract": {
+                  "underlying_symbol": "SPY",
+                  "expiration_date": "2025-03-21",
+                  "strike": 108,
+                  "option_right": "call",
+                  "occ_symbol": "SPY250321C00108000"
+                },
+                "quote": { "bid": null, "ask": null, "mark": null, "last": null },
+                "greeks": null,
+                "implied_volatility": 0.22,
+                "underlying_price": 100
+              }
+            }
+          ],
+          "qty": 2,
+          "underlying_price": 100,
+          "evaluation_time": "2025-02-19 11:00:00",
+          "dividend_yield": 0,
+          "rate_curve": [
+            { "years": 0.08333333333333333, "rate": 0.0418 },
+            { "years": 0.25, "rate": 0.042 },
+            { "years": 0.5, "rate": 0.0422 },
+            { "years": 1, "rate": 0.0425 },
+            { "years": 2, "rate": 0.043 }
+          ]
+        },
+        "options": {
+          "sections": ["break_even", "peak", "probability"],
+          "price_search": { "lower_bound": 1, "upper_bound": 300, "scan_step": 1 },
+          "probability": { "horizon_days": 30, "volatility": 0.28 }
+        }
+      },
+      "tolerance": 1e-06,
+      "expected": {
+        "cost": "4580.00",
+        "option_cost": "4580.00",
+        "stock_cost": "0.00",
+        "value": null,
+        "value_source": null,
+        "model_value": null,
+        "mid_value": null,
+        "pnl": null,
+        "mark_status": "not_requested",
+        "greeks": null,
+        "greeks_status": "not_requested",
+        "break_even": {
+          "points": [{ "at": 100.28260642779853, "direction": 1 }],
+          "touches": [],
+          "profit_regions": [
+            {
+              "lower": 100.28260642779853,
+              "upper": 300,
+              "lower_is_window": false,
+              "upper_is_window": true
+            }
+          ],
+          "range_status": "roots",
+          "lower_truncated": false,
+          "upper_truncated": true,
+          "lower_unbounded": false,
+          "upper_unbounded": false
+        },
+        "break_even_status": "ok",
+        "curve": null,
+        "curve_status": "not_requested",
+        "peak": {
+          "spot": 124.05918671755131,
+          "pnl": 1349.3512141009996,
+          "at_boundary": false,
+          "window_limited": true,
+          "non_positive": false
+        },
+        "peak_status": "ok",
+        "probability": 0.4859777575484585,
+        "probability_status": "ok",
+        "theta_zero": null,
+        "theta_zero_status": "not_requested"
+      }
+    },
+    {
+      "id": "samples-above-max-samples-exhaust-budget",
+      "api": "analysis.analyze_strategy",
+      "input": {
+        "analysis": {
+          "positions": [
+            {
+              "contract": "SPY250919C00080000",
+              "qty": 1,
+              "avg_cost": "23.50",
+              "leg_type": "longcall",
+              "snapshot": {
+                "as_of": "2025-02-19 11:00:00",
+                "contract": {
+                  "underlying_symbol": "SPY",
+                  "expiration_date": "2025-09-19",
+                  "strike": 80,
+                  "option_right": "call",
+                  "occ_symbol": "SPY250919C00080000"
+                },
+                "quote": { "bid": null, "ask": null, "mark": null, "last": null },
+                "greeks": null,
+                "implied_volatility": 0.28,
+                "underlying_price": 100
+              }
+            },
+            {
+              "contract": "SPY250321C00108000",
+              "qty": -1,
+              "avg_cost": "0.60",
+              "leg_type": "shortcall",
+              "snapshot": {
+                "as_of": "2025-02-19 11:00:00",
+                "contract": {
+                  "underlying_symbol": "SPY",
+                  "expiration_date": "2025-03-21",
+                  "strike": 108,
+                  "option_right": "call",
+                  "occ_symbol": "SPY250321C00108000"
+                },
+                "quote": { "bid": null, "ask": null, "mark": null, "last": null },
+                "greeks": null,
+                "implied_volatility": 0.22,
+                "underlying_price": 100
+              }
+            }
+          ],
+          "qty": 2,
+          "underlying_price": 100,
+          "evaluation_time": "2025-02-19 11:00:00",
+          "dividend_yield": 0,
+          "rate_curve": [
+            { "years": 0.08333333333333333, "rate": 0.0418 },
+            { "years": 0.25, "rate": 0.042 },
+            { "years": 0.5, "rate": 0.0422 },
+            { "years": 1, "rate": 0.0425 },
+            { "years": 2, "rate": 0.043 }
+          ]
+        },
+        "options": {
+          "sections": ["break_even", "peak", "probability", "curve"],
+          "price_search": {
+            "lower_bound": 90,
+            "upper_bound": 110,
+            "scan_step": 10,
+            "samples": 600,
+            "max_samples": 500
+          },
+          "probability": { "horizon_days": 30, "volatility": 0.28 }
+        }
+      },
+      "tolerance": 1e-06,
+      "expected": {
+        "cost": "4580.00",
+        "option_cost": "4580.00",
+        "stock_cost": "0.00",
+        "value": null,
+        "value_source": null,
+        "model_value": null,
+        "mid_value": null,
+        "pnl": null,
+        "mark_status": "not_requested",
+        "greeks": null,
+        "greeks_status": "not_requested",
+        "break_even": null,
+        "break_even_status": "budget_exhausted",
+        "curve": [
+          { "underlying_price": 90, "mark_value": 2925.8568943539785, "pnl": -1654.1431056460215 },
+          { "underlying_price": 100, "mark_value": 4536.780654736205, "pnl": -43.21934526379482 },
+          { "underlying_price": 110, "mark_value": 5659.200194752179, "pnl": 1079.2001947521794 }
+        ],
+        "curve_status": "ok",
+        "peak": null,
+        "peak_status": "budget_exhausted",
+        "probability": null,
+        "probability_status": "budget_exhausted",
+        "theta_zero": null,
+        "theta_zero_status": "not_requested"
+      }
     }
   ]
 }

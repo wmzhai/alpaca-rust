@@ -1,10 +1,12 @@
 export {
   analyzeStrategy,
+  calibratePositionsToMark,
   findThetaZero,
 } from './strategyAnalysis';
 export type {
   AnalysisSection,
   BreakEvenSection,
+  CalibratePositionsToMarkInput,
   DirectedRoot,
   EvaluationRequest,
   PeakSection,
@@ -24,7 +26,7 @@ export type {
 
 import { fail } from './error';
 import { canonicalContract, type ContractInput } from './contract';
-import { extrinsicValue, greeksDefault, intrinsicValue } from './pricing';
+import { extrinsicValue, greekDefault, intrinsicValue } from './pricing';
 import type { AssignmentRiskLevel, MoneynessLabel, OptionPosition, OptionRight, ShortItmPosition } from './types';
 
 const CONTRACT_MULTIPLIER = 100;
@@ -320,7 +322,7 @@ export function strikeForTargetDelta(
       strike < spot * 1.5 + strikeStep * 0.5;
       strike += strikeStep
     ) {
-      const greeks = greeksDefault({
+      const delta = greekDefault({
         spot,
         strike,
         years,
@@ -328,8 +330,8 @@ export function strikeForTargetDelta(
         dividendYield,
         volatility,
         optionRight: 'call',
-      });
-      if (greeks.delta <= targetDelta) {
+      }, 'delta');
+      if (delta <= targetDelta) {
         return strike;
       }
     }
@@ -339,7 +341,7 @@ export function strikeForTargetDelta(
       strike <= spot * 1.1 + strikeStep * 0.5;
       strike += strikeStep
     ) {
-      const greeks = greeksDefault({
+      const delta = greekDefault({
         spot,
         strike,
         years,
@@ -347,8 +349,8 @@ export function strikeForTargetDelta(
         dividendYield,
         volatility,
         optionRight: 'put',
-      });
-      if (greeks.delta <= targetDelta) {
+      }, 'delta');
+      if (delta <= targetDelta) {
         return strike;
       }
     }

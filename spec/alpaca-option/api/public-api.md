@@ -157,7 +157,9 @@ Field-level definitions live in `../models/core-models.md`.
 | Rust: `pricing.gamma_black_scholes(input)` | `number` | returns Gamma from `BlackScholesInput` without calculating price, normal CDF values, or the other Greeks; it uses the caller-supplied `rate` and the same validation contract as the full pricing APIs |
 | `pricing.greeks_black_scholes(input)` / `pricing.greeksBlackScholes(input)` | `Greeks` | returns `delta/gamma/vega/theta/rho` from `BlackScholesInput` |
 | `pricing.greeks_default(input)` / `pricing.greeksDefault(input)` | `Greeks` | central differences of the 2002 price; vega is per volatility point, theta is per day, rho is per 1% rate |
+| `pricing.greek_default(input, name)` / `pricing.greekDefault(input, name)` | `number` | one `GreekName` (`delta/gamma/vega/theta/rho`) with the same finite differences as `greeks_default`, pricing only the bumps that Greek needs |
 | `pricing.implied_volatility_from_price(input)` / `pricing.impliedVolatilityFromPrice(input)` | `number` | solves IV from a target option price with the 2002 price and the caller dividend yield |
+| `pricing.calibrate_iv_to_mark(input)` / `pricing.calibrateIvToMark(input)` | `number \| null` | solves IV so the 2002 price at dividend yield 0 matches `mark` within 1e-4; returns `fallback_iv` when it already matches or the mark cannot be bracketed; TS memoizes results in a bounded cache |
 | `pricing.intrinsic_value(spot, strike, option_right)` / `pricing.intrinsicValue(spot, strike, optionRight)` | `number` | returns intrinsic value |
 | `pricing.extrinsic_value(option_price, spot, strike, option_right)` / `pricing.extrinsicValue(optionPrice, spot, strike, optionRight)` | `number` | returns `max(option_price - intrinsic_value, 0)` |
 | `pricing.contract_extrinsic_value(option_price, spot, contract)` / `pricing.contractExtrinsicValue(optionPrice, spot, contract)` | `number \| null` | directly accepts canonical contract or legacy contract input and returns an empty value for invalid cases |
@@ -174,6 +176,7 @@ Field-level definitions live in `../models/core-models.md`.
 | --- | --- | --- |
 | `probability.expiry_probability_in_range(...)` / `probability.expiryProbabilityInRange(input)` | `number` | zero-drift probability from spot, bounds, years, and volatility; rate and dividend yield are validated and do not enter `z` |
 | Rust: `probability.expiry_probability_in_range_with_rate(...)` | `number` | explicit-rate Rust variant for callers that should not use the default curve |
+| `probability.profit_loss_scan_window(spot, implied_move, strikes)` / `probability.profitLossScanWindow({ spot, impliedMove, strikes })` | `(lower, upper)` / `{ lower, upper }` | five implied moves around spot, floored at 0, widened to every positive strike |
 
 ## `rate`
 
@@ -216,7 +219,8 @@ Field-level definitions live in `../models/core-models.md`.
 | `analysis.short_extrinsic_amount(spot, positions, structure_quantity?)` / `analysis.shortExtrinsicAmount(spot, positions, structureQuantity?)` | `number \| null` | totals the remaining extrinsic dollar amount across short legs |
 | `analysis.short_itm_positions(spot, positions)` / `analysis.shortItmPositions(spot, positions)` | `ShortItmPosition[]` | returns all short option legs that are ITM at the current spot |
 | `analysis.strike_for_target_delta(...)` / `analysis.strikeForTargetDelta(...)` | `number` | solves for the strike that matches a target delta |
-| `analysis.analyze_strategy(input, options)` / `analysis.analyzeStrategy(input, options)` | `StrategyAnalysis` | prices any option list plus stock from `avg_cost`, explicit `entry_cost`, or authoritative `cashflow`; default sections are mark and greeks; break-even, curve, peak, probability, and theta-zero run only when requested |
+| `analysis.analyze_strategy(input, options)` / `analysis.analyzeStrategy(input, options)` | `StrategyAnalysis` | prices any option list plus stock from `avg_cost`, explicit `entry_cost`, or authoritative `cashflow`; default sections are mark and greeks; break-even, curve, peak, probability, and theta-zero run only when requested; break-even, peak, and probability share one PnL-only scan (see core semantics) |
+| `analysis.calibrate_positions_to_mark(positions, input)` / `analysis.calibratePositionsToMark(positions, input)` | `OptionPosition[]` | copies positions with `snapshot.implied_volatility` re-solved by `calibrate_iv_to_mark` against the two-sided mid, else a positive mark; legs without a usable quote keep the provider IV |
 | `analysis.find_theta_zero(search, theta_at)` / `analysis.findThetaZero(search, thetaAt)` | `ThetaZeroSection` | binary-searches a caller-supplied theta over New York timestamps; one hour is the default precision |
 
 ## `payoff`
@@ -262,6 +266,7 @@ Field-level definitions live in `../models/core-models.md`.
 | `OptionStrategy::calculate_cost_from_positions()` / `OptionStrategy.calculateCostFromPositions()` | `Decimal` / `number` | build/preview helper that explicitly overwrites instance `cost` from positions; runtime callers should preserve true database/order-derived cost instead |
 | `OptionStrategy::calculate_value/pnl/spread/greeks()` / `OptionStrategy.calculateValue/Pnl/Spread/Greeks()` | field value | refreshes display metrics from current instance state without implicitly resetting entry cost |
 | `OptionStrategy::find_break_even_left/right(input)` / `OptionStrategy.findBreakEvenLeft/Right(input)` | `number \| null` | scans from a strategy-selected pivot toward one boundary and refines the first finite PnL root found |
+| `OptionStrategy::greek_at(price, name)` / `OptionStrategy.greekAt(price, name)` | `number` | one model Greek at `price`, equal to the matching `greeks_at` field (delta includes stock) |
 | `OptionStrategy::maximize_pnl_in_range(...)` / `OptionStrategy.maximizePnlInRange(...)` | `StrategyPnlPeak` | finds the local maximum PnL point inside a supplied range |
 | `OptionStrategy::pnl_peak_from_current(input)` / `OptionStrategy.pnlPeakFromCurrent(input)` | `StrategyPnlPeak \| null` | starts at the current price, follows the PnL-improving side, and returns the nearby positive PnL peak; it does not encode downstream strategy-specific BE/open-side orchestration |
 

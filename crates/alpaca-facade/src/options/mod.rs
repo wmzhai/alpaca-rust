@@ -12,11 +12,11 @@ use alpaca_data::Client;
 use alpaca_data::options::{OptionsFeed, Snapshot, SnapshotsRequest, ordered_snapshots};
 use alpaca_data::stocks::display_stock_symbol;
 use alpaca_option::contract;
-use alpaca_option::pricing;
+use alpaca_option::pricing::{self, CalibrateIvToMarkInput};
 use alpaca_option::url;
 use alpaca_option::{
     Greeks, OptionError, OptionPosition, OptionQuote, OptionResult, OptionSnapshot,
-    StrategyLegInput,
+    StrategyLegInput, risk_free_rate_for_years,
 };
 use alpaca_time::calendar;
 use alpaca_time::clock;
@@ -27,8 +27,6 @@ use rust_decimal::prelude::ToPrimitive;
 use serde::{Deserialize, Serialize};
 
 const GREEKS_EPSILON: f64 = 1e-10;
-const DEFAULT_DIVIDEND_YIELD: f64 = 0.0;
-const MAX_INFERRED_IV: f64 = 2.0;
 const MIN_TIME_YEARS: f64 = 0.0001;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -132,17 +130,14 @@ fn positive_quote_price(value: Option<f64>) -> Option<f64> {
     value.filter(|value| value.is_finite() && *value > 0.0)
 }
 
-fn inversion_quote_price(quote: &OptionQuote, invert_iv: bool) -> Option<f64> {
-    if invert_iv {
-        match (
-            positive_quote_price(quote.bid),
-            positive_quote_price(quote.ask),
-        ) {
-            (Some(bid), Some(ask)) => Some((bid + ask) / 2.0),
-            _ => positive_quote_price(quote.mark),
-        }
-    } else {
-        positive_quote_price(quote.mark).or_else(|| positive_quote_price(quote.last))
+/// Calibration target: the two-sided mid when both sides are positive, else the mark.
+fn calibration_target_price(quote: &OptionQuote) -> Option<f64> {
+    match (
+        positive_quote_price(quote.bid),
+        positive_quote_price(quote.ask),
+    ) {
+        (Some(bid), Some(ask)) => Some((bid + ask) / 2.0),
+        _ => positive_quote_price(quote.mark),
     }
 }
 
@@ -187,38 +182,57 @@ fn reference_spot(price: Option<Decimal>) -> Option<f64> {
         .and_then(|price| valid_underlying_price(Some(price)))
 }
 
-fn infer_iv(
+/// Default-model IV (dividend yield 0, rate from the installed curve) that reproduces
+/// `option_price`, or `fallback_iv` when the price cannot be bracketed.
+fn calibrated_iv(
     contract: &alpaca_option::OptionContract,
     option_price: f64,
     underlying_price: f64,
     years: f64,
-    dividend_yield: f64,
+    fallback_iv: Option<f64>,
 ) -> Option<f64> {
-    pricing::implied_volatility_from_price(&alpaca_option::BlackScholesImpliedVolatilityInput::new(
-        option_price,
+    pricing::calibrate_iv_to_mark(&CalibrateIvToMarkInput {
+        spot: underlying_price,
+        strike: contract.strike,
+        years,
+        rate: risk_free_rate_for_years(years),
+        option_right: contract.option_right.clone(),
+        mark: option_price,
+        fallback_iv,
+    })
+    .and_then(|value| valid_iv(Some(value)))
+}
+
+/// Default-model Greeks with dividend yield 0 and the curve rate for `years`.
+fn model_greeks(
+    contract: &alpaca_option::OptionContract,
+    underlying_price: f64,
+    years: f64,
+    implied_volatility: f64,
+) -> Option<Greeks> {
+    pricing::greeks_default(&alpaca_option::BlackScholesInput::new(
         underlying_price,
         contract.strike,
         years,
-        dividend_yield,
+        0.0,
+        implied_volatility,
         contract.option_right.clone(),
     ))
     .ok()
-    .map(|value| value.min(MAX_INFERRED_IV))
 }
 
+/// Calibrates IV to the quote (two-sided mid, else mark) with dividend yield 0 and
+/// recomputes Greeks from it. In session the provider IV is the calibration fallback;
+/// off session provider IV and Greeks are discarded and only the close-based inversion
+/// is trusted.
 fn repaired_greeks_and_iv(
     contract: &alpaca_option::OptionContract,
     quote: &OptionQuote,
     provider_greeks: Option<Greeks>,
     provider_iv: Option<f64>,
     pricing_reference: Option<&OptionPricingReference>,
-    dividend_yield: Option<f64>,
 ) -> (Option<Greeks>, Option<f64>) {
     let invert_iv = pricing_reference.is_some_and(|reference| reference.invert_iv);
-    if !invert_iv && !snapshot_needs_repair(provider_greeks.as_ref(), provider_iv) {
-        return (provider_greeks, valid_iv(provider_iv));
-    }
-
     let fallback_greeks = (!invert_iv && !greeks_are_invalid(provider_greeks.as_ref()))
         .then_some(provider_greeks)
         .flatten();
@@ -229,6 +243,10 @@ fn repaired_greeks_and_iv(
     let Some(iv_spot) = reference_spot(pricing_reference.iv_underlying_price) else {
         return (fallback_greeks, fallback_iv);
     };
+    let target_price = calibration_target_price(quote);
+    if target_price.is_none() && !snapshot_needs_repair(fallback_greeks.as_ref(), fallback_iv) {
+        return (fallback_greeks, fallback_iv);
+    }
 
     let years = expiration::years(
         &contract.expiration_date,
@@ -236,32 +254,18 @@ fn repaired_greeks_and_iv(
         None,
     )
     .max(MIN_TIME_YEARS);
-    let dividend_yield = dividend_yield.unwrap_or(DEFAULT_DIVIDEND_YIELD);
-    let implied_volatility = if let Some(implied_volatility) = fallback_iv {
-        Some(implied_volatility)
-    } else {
-        inversion_quote_price(quote, invert_iv).and_then(|option_price| {
-            infer_iv(contract, option_price, iv_spot, years, dividend_yield)
-        })
+    let implied_volatility = match target_price {
+        Some(option_price) => calibrated_iv(contract, option_price, iv_spot, years, fallback_iv),
+        None => fallback_iv,
     };
-
     let Some(implied_volatility) = implied_volatility else {
         return (fallback_greeks, fallback_iv);
     };
 
-    let mut greeks = match pricing::greeks_default(&alpaca_option::BlackScholesInput::new(
-        iv_spot,
-        contract.strike,
-        years,
-        dividend_yield,
-        implied_volatility,
-        contract.option_right.clone(),
-    )) {
-        Ok(greeks) => greeks,
-        Err(_) => return (fallback_greeks, Some(implied_volatility)),
+    let Some(mut greeks) = model_greeks(contract, iv_spot, years, implied_volatility) else {
+        return (fallback_greeks, Some(implied_volatility));
     };
-
-    if let Some(option_price) = inversion_quote_price(quote, invert_iv) {
+    if let Some(option_price) = target_price {
         capped_low_price_greeks(contract, option_price, iv_spot, &mut greeks);
     }
 
@@ -272,7 +276,6 @@ pub fn apply_optionstrat_premium_model(
     snapshot: &mut OptionSnapshot,
     premium_per_contract: Option<f64>,
     pricing_reference: Option<&OptionPricingReference>,
-    dividend_yield: Option<f64>,
 ) -> OptionResult<()> {
     let Some(option_price) = premium_per_contract.filter(|value| value.is_finite() && *value > 0.0)
     else {
@@ -295,23 +298,14 @@ pub fn apply_optionstrat_premium_model(
         None,
     )
     .max(MIN_TIME_YEARS);
-    let dividend_yield = dividend_yield.unwrap_or(DEFAULT_DIVIDEND_YIELD);
-    let Some(implied_volatility) =
-        infer_iv(&contract, option_price, iv_spot, years, dividend_yield)
+    let Some(implied_volatility) = calibrated_iv(&contract, option_price, iv_spot, years, None)
     else {
         return Ok(());
     };
 
     snapshot.implied_volatility = Some(implied_volatility);
     snapshot.underlying_price = Some(iv_spot);
-    if let Ok(greeks) = pricing::greeks_default(&alpaca_option::BlackScholesInput::new(
-        iv_spot,
-        contract.strike,
-        years,
-        dividend_yield,
-        implied_volatility,
-        contract.option_right,
-    )) {
+    if let Some(greeks) = model_greeks(&contract, iv_spot, years, implied_volatility) {
         snapshot.greeks = Some(greeks);
     }
 
@@ -387,7 +381,6 @@ pub fn map_snapshot_with_pricing_reference(
     occ_symbol: &str,
     snapshot: &Snapshot,
     pricing_reference: Option<&OptionPricingReference>,
-    dividend_yield: Option<f64>,
 ) -> OptionResult<OptionSnapshot> {
     let contract = contract::parse_occ_symbol(occ_symbol).ok_or_else(|| {
         OptionError::new(
@@ -404,7 +397,6 @@ pub fn map_snapshot_with_pricing_reference(
         provider_greeks,
         provider_iv,
         pricing_reference,
-        dividend_yield,
     );
 
     Ok(OptionSnapshot {
@@ -428,34 +420,26 @@ pub fn map_snapshot(
     occ_symbol: &str,
     snapshot: &Snapshot,
     underlying_price: Option<Decimal>,
-    dividend_yield: Option<f64>,
 ) -> OptionResult<OptionSnapshot> {
     let now = clock::now();
     let pricing_reference =
         pricing_reference_for_snapshot(snapshot, underlying_price, underlying_price, &now)?;
-    map_snapshot_with_pricing_reference(
-        occ_symbol,
-        snapshot,
-        Some(&pricing_reference),
-        dividend_yield,
-    )
+    map_snapshot_with_pricing_reference(occ_symbol, snapshot, Some(&pricing_reference))
 }
 
 pub fn map_snapshots(
     snapshots: &HashMap<String, Snapshot>,
     underlying_prices: Option<&HashMap<String, Decimal>>,
-    dividend_yield: Option<f64>,
 ) -> OptionResult<Vec<OptionSnapshot>> {
     let now = clock::now();
     let pricing_references =
         pricing_references_for_snapshots(snapshots, underlying_prices, underlying_prices, &now)?;
-    map_snapshots_with_pricing_references(snapshots, Some(&pricing_references), dividend_yield)
+    map_snapshots_with_pricing_references(snapshots, Some(&pricing_references))
 }
 
 pub fn map_snapshots_with_pricing_references(
     snapshots: &HashMap<String, Snapshot>,
     pricing_references: Option<&HashMap<String, OptionPricingReference>>,
-    dividend_yield: Option<f64>,
 ) -> OptionResult<Vec<OptionSnapshot>> {
     ordered_snapshots(snapshots)
         .into_iter()
@@ -464,7 +448,6 @@ pub fn map_snapshots_with_pricing_references(
                 occ_symbol,
                 snapshot,
                 pricing_references.and_then(|references| references.get(occ_symbol)),
-                dividend_yield,
             )
         })
         .collect()
@@ -491,7 +474,6 @@ pub fn map_live_snapshots(
     snapshots: &HashMap<String, Snapshot>,
     latest_prices: Option<&HashMap<String, Decimal>>,
     iv_prices: Option<&HashMap<String, Decimal>>,
-    dividend_yield: Option<f64>,
 ) -> OptionResult<Vec<OptionSnapshot>> {
     let now = clock::now();
     let iv_prices = iv_prices.or_else(|| {
@@ -504,7 +486,6 @@ pub fn map_live_snapshots(
     map_snapshots_with_pricing_references(
         snapshots,
         (!pricing_references.is_empty()).then_some(&pricing_references),
-        dividend_yield,
     )
 }
 
@@ -532,7 +513,7 @@ pub async fn resolve_positions_from_optionstrat_url(
         .await
         .map_err(|error| OptionError::new("provider_snapshot_fetch_failed", error.to_string()))?
         .snapshots;
-    let mapped_snapshots = map_live_snapshots(&snapshots, None, None, None)?;
+    let mapped_snapshots = map_live_snapshots(&snapshots, None, None)?;
     let snapshots_by_occ = mapped_snapshots
         .into_iter()
         .map(|snapshot| (snapshot.contract.occ_symbol.clone(), snapshot))
@@ -646,7 +627,7 @@ mod tests {
         let contract = contract::parse_occ_symbol(occ_symbol).expect("test OCC should parse");
         let years = expiration::years(&contract.expiration_date, Some(evaluation_time), None)
             .max(MIN_TIME_YEARS);
-        infer_iv(&contract, option_price, spot, years, 0.0).expect("test IV should invert")
+        calibrated_iv(&contract, option_price, spot, years, None).expect("test IV should invert")
     }
 
     fn expected_greeks(
@@ -748,18 +729,15 @@ mod tests {
             OCC_SYMBOL,
             &snapshot,
             Some(&pricing_reference(evaluation_time, spot, spot, false)),
-            Some(0.0),
         )
         .expect("snapshot should map");
 
         assert_eq!(mapped.underlying_price, Some(spot));
-        assert_close(
-            mapped
-                .implied_volatility
-                .expect("fallback IV should be inferred"),
-            expected_iv,
-            1e-5,
-        );
+        let iv = mapped
+            .implied_volatility
+            .expect("fallback IV should be inferred");
+        assert_close(iv, expected_iv, 1e-3);
+        assert_close(option_price_for(spot, evaluation_time, iv), option_price, 1e-4);
     }
 
     #[test]
@@ -794,7 +772,6 @@ mod tests {
                 close_spot,
                 true,
             )),
-            Some(0.0),
         )
         .expect("premium model should apply");
 
@@ -804,7 +781,7 @@ mod tests {
                 .implied_volatility
                 .expect("URL premium should infer IV"),
             expected_iv,
-            1e-5,
+            1e-3,
         );
         let expected = expected_greeks(OCC_SYMBOL, close_spot, evaluation_time, expected_iv);
         assert_close(
@@ -814,13 +791,47 @@ mod tests {
                 .expect("URL premium should repair greeks")
                 .delta,
             expected.delta,
-            1e-5,
+            1e-3,
         );
     }
 
     #[test]
-    fn provider_iv_is_preserved_when_valid() {
-        let mut snapshot = option_snapshot("2026-06-01 10:00:00", 5.0);
+    fn in_session_iv_is_calibrated_to_mid_with_zero_dividend() {
+        let evaluation_time = "2026-06-01 10:00:00";
+        let spot = 100.0;
+        let option_price = option_price_for(spot, evaluation_time, 0.31);
+        let mut snapshot = option_snapshot(evaluation_time, option_price);
+        snapshot.implied_volatility = Some(0.42);
+        snapshot.greeks = Some(ProviderGreeks {
+            delta: Some(0.5),
+            gamma: Some(0.02),
+            theta: Some(-0.04),
+            vega: Some(0.12),
+            rho: Some(0.03),
+        });
+
+        let mapped = map_snapshot_with_pricing_reference(
+            OCC_SYMBOL,
+            &snapshot,
+            Some(&pricing_reference(evaluation_time, spot, spot, false)),
+        )
+        .expect("snapshot should map");
+
+        let iv = mapped
+            .implied_volatility
+            .expect("in-session IV should be calibrated");
+        assert_close(option_price_for(spot, evaluation_time, iv), option_price, 1e-4);
+        let expected = expected_greeks(OCC_SYMBOL, spot, evaluation_time, iv);
+        assert_close(
+            mapped.greeks.as_ref().expect("calibrated greeks").delta,
+            expected.delta,
+            1e-9,
+        );
+    }
+
+    #[test]
+    fn provider_iv_is_kept_when_quote_has_no_price() {
+        let mut snapshot = option_snapshot("2026-06-01 10:00:00", 0.0);
         snapshot.implied_volatility = Some(0.42);
         snapshot.greeks = Some(ProviderGreeks {
             delta: Some(0.5),
@@ -839,7 +850,6 @@ mod tests {
                 100.0,
                 false,
             )),
-            Some(0.0),
         )
         .expect("snapshot should map");
 
@@ -892,7 +902,6 @@ mod tests {
                 close_spot,
                 true,
             )),
-            Some(0.0),
         )
         .expect("snapshot should map");
 
@@ -933,7 +942,7 @@ mod tests {
         };
 
         let mapped =
-            map_snapshot_with_pricing_reference(SMH_OCC, &snapshot, Some(&reference), Some(0.0))
+            map_snapshot_with_pricing_reference(SMH_OCC, &snapshot, Some(&reference))
                 .expect("snapshot should map");
 
         assert_eq!(mapped.implied_volatility, None);

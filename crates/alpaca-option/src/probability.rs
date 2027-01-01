@@ -442,8 +442,10 @@ pub struct ProfitLossBounds {
     pub min_pnl: f64,
 }
 
+/// Several-expiration scan window.
 /// Five implied moves around the spot, floored at 0, then expanded to every positive strike.
-fn profit_loss_scan_window(spot: f64, implied_move: f64, strikes: &[f64]) -> (f64, f64) {
+/// Returns `(lower, upper)`; mirrors TS `profitLossScanWindow`.
+pub fn profit_loss_scan_window(spot: f64, implied_move: f64, strikes: &[f64]) -> (f64, f64) {
     let move_size = if implied_move.is_finite() {
         implied_move.max(0.0)
     } else {

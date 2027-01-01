@@ -1,10 +1,12 @@
-import { clock as timeClock, session as timeSession } from '@alpaca/time';
+import { clock as timeClock, expiration as timeExpiration, session as timeSession } from '@alpaca/time';
 
+import { canonicalContract } from './contract';
 import { fail } from './error';
-import { refineBracketedRoot, roundHalfEven, scanRangeExtrema } from './numeric';
-import { OptionStrategy } from './optionStrategy';
-import { chanceOfProfit, polishedDirectedBreakEvens, type DirectedBreakEven } from './probability';
-import type { RiskFreeRatePoint } from './rate';
+import { roundHalfEven } from './numeric';
+import { OptionStrategy, strategyLegValue, type PreparedStrategyLeg } from './optionStrategy';
+import { chanceOfProfit, profitLossScanWindow } from './probability';
+import { calibrateIvToMark } from './pricing';
+import { activeRiskFreeRateCurve, rateOnCurve, type RiskFreeRatePoint } from './rate';
 import { quoteMidOptionValue } from './snapshot';
 import type { Greeks, OptionPosition, OptionRight, OptionStrategyCurvePoint } from './types';
 
@@ -17,6 +19,10 @@ const DEFAULT_MAX_ITERATIONS = 80;
 const DEFAULT_MAX_SAMPLES = 4096;
 const DEFAULT_THETA_PRECISION_SECONDS = 3600;
 const DEFAULT_THETA_ITERATIONS = 64;
+const DEFAULT_SCAN_SAMPLES = 500;
+/** Forward-difference bump of the PnL slope, a tenth of the smallest quote tick. */
+const DERIVATIVE_BUMP = 0.001;
+const CONTRACT_MULTIPLIER = 100;
 
 export type AnalysisSection =
   | 'mark'
@@ -59,6 +65,14 @@ export type PriceSearch = {
   tolerance?: number | null;
   max_iterations?: number | null;
   max_samples?: number | null;
+  /**
+   * One-sigma price move. When set, break_even, peak, and probability scan
+   * `probability.profitLossScanWindow({ spot: underlying_price, impliedMove, strikes })`
+   * instead of `[lower_bound, upper_bound]`. `curve` always uses the bounds.
+   */
+  implied_move?: number | null;
+  /** Evenly spaced PnL samples of the break_even / peak / probability pass. Default 500. */
+  samples?: number | null;
 };
 
 export type ProbabilityRequest = {
@@ -300,10 +314,10 @@ function emptyAnalysis(book: ResolvedBook): StrategyAnalysis {
 function fillMark(
   analysis: StrategyAnalysis,
   input: StrategyAnalysisInput,
-  strategy: OptionStrategy,
+  evaluator: PnlEvaluator,
   book: ResolvedBook,
 ): void {
-  const model = roundHalfEven(strategy.markValueAt(input.underlying_price), 2);
+  const model = roundHalfEven(evaluator.markValueAt(input.underlying_price), 2);
   const stockValue = roundHalfEven((input.stock_qty ?? 0) * input.underlying_price, 2);
   const optionMid = quoteMidOptionValue(input.positions, structureScale(input.qty));
   const mid = optionMid == null ? null : roundHalfEven(optionMid + stockValue, 2);
@@ -318,7 +332,15 @@ function fillMark(
   analysis.mark_status = 'ok';
 }
 
-function validateSearch(search: PriceSearch): { step: number; tolerance: number; maxIterations: number; maxSamples: number } {
+type SearchLimits = {
+  step: number;
+  tolerance: number;
+  maxIterations: number;
+  maxSamples: number;
+  samples: number;
+};
+
+function validateSearch(search: PriceSearch): SearchLimits {
   if (!Number.isFinite(search.lower_bound) || search.lower_bound < 0) {
     fail('invalid_analysis_input', `lower_bound must be non-negative: ${search.lower_bound}`);
   }
@@ -341,7 +363,14 @@ function validateSearch(search: PriceSearch): { step: number; tolerance: number;
   if (!Number.isInteger(maxSamples) || maxSamples <= 0) {
     fail('invalid_analysis_input', 'max_samples must be greater than zero');
   }
-  return { step, tolerance, maxIterations, maxSamples };
+  const samples = search.samples ?? DEFAULT_SCAN_SAMPLES;
+  if (!Number.isInteger(samples) || samples < 2) {
+    fail('invalid_analysis_input', `samples must be an integer of at least 2: ${samples}`);
+  }
+  if (search.implied_move != null && (!Number.isFinite(search.implied_move) || search.implied_move < 0)) {
+    fail('invalid_analysis_input', `implied_move must be finite and non-negative: ${search.implied_move}`);
+  }
+  return { step, tolerance, maxIterations, maxSamples, samples };
 }
 
 function sampleCount(lower: number, upper: number, step: number): number {
@@ -352,92 +381,261 @@ function optionRightOf(position: OptionPosition): OptionRight {
   return position.option_right ?? position.snapshot.contract.option_right;
 }
 
-function searchNodes(strategy: OptionStrategy, search: PriceSearch, step: number): number[] {
-  const nodes = [search.lower_bound, search.upper_bound, ...(search.nodes ?? [])];
+function sign(value: number): -1 | 0 | 1 {
+  if (value > 0) {
+    return 1;
+  }
+  if (value < 0) {
+    return -1;
+  }
+  return 0;
+}
+
+function sortedUnique(values: readonly number[]): number[] {
+  const finite = values.filter((value) => Number.isFinite(value)).sort((left, right) => left - right);
+  const unique: number[] = [];
+  for (const value of finite) {
+    const previous = unique[unique.length - 1];
+    if (previous == null || Math.abs(previous - value) > NODE_DEDUPE) {
+      unique.push(value);
+    }
+  }
+  return unique;
+}
+
+/**
+ * PnL of the analyzed book with a per-call cache of each leg's value, keyed by leg index and price.
+ * Same arithmetic as `OptionStrategy.pnlAt`, so cached and uncached values are identical.
+ */
+class PnlEvaluator {
+  private readonly legs: PreparedStrategyLeg[];
+  private readonly caches: Map<number, number>[];
+  private readonly qty: number;
+  private readonly stockQty: number;
+  private readonly entry: number;
+
+  constructor(strategy: OptionStrategy) {
+    this.legs = strategy.preparedLegs();
+    this.caches = this.legs.map(() => new Map<number, number>());
+    this.qty = strategy.qty;
+    this.stockQty = strategy.stock_qty;
+    this.entry = strategy.entryValue();
+  }
+
+  markValueAt(price: number): number {
+    let total = 0;
+    for (let index = 0; index < this.legs.length; index += 1) {
+      const cache = this.caches[index]!;
+      let value = cache.get(price);
+      if (value === undefined) {
+        const leg = this.legs[index]!;
+        value = strategyLegValue(leg, price) * leg.qty * CONTRACT_MULTIPLIER;
+        cache.set(price, value);
+      }
+      total += value;
+    }
+    if (this.legs.length === 0) {
+      if (!Number.isFinite(price) || price < 0) {
+        fail('invalid_strategy_payoff_input', `underlyingPrice must be non-negative: ${price}`);
+      }
+    }
+    return total * this.qty + (Number.isFinite(price) ? this.stockQty * price : 0);
+  }
+
+  pnlAt(price: number): number {
+    return this.markValueAt(price) - this.entry;
+  }
+
+  /** PnL, or NaN when the model cannot price `price`. */
+  safePnlAt(price: number): number {
+    try {
+      return this.pnlAt(price);
+    } catch {
+      return Number.NaN;
+    }
+  }
+}
+
+type PnlNode = { at: number; pnl: number };
+
+/** One PnL-only pass over the price window, shared by break_even, peak, and probability. */
+type PnlCharacteristics = {
+  lower: number;
+  upper: number;
+  nodes: PnlNode[];
+  points: DirectedRoot[];
+  maxSpot: number;
+  maxValue: number;
+  minValue: number;
+};
+
+function scanWindow(
+  strategy: OptionStrategy,
+  input: StrategyAnalysisInput,
+  search: PriceSearch,
+): { lower: number; upper: number } {
+  if (search.implied_move == null) {
+    return { lower: search.lower_bound, upper: search.upper_bound };
+  }
+  const strikes = strategy.positions
+    .map((position) => position.strike ?? Number.NaN)
+    .filter((strike) => Number.isFinite(strike));
+  return profitLossScanWindow({ spot: input.underlying_price, impliedMove: search.implied_move, strikes });
+}
+
+function windowKnots(strategy: OptionStrategy, search: PriceSearch, lower: number, upper: number): number[] {
+  const knots = [lower, upper];
   for (const position of strategy.positions) {
     const strike = position.strike;
-    if (strike != null && strike >= search.lower_bound && strike <= search.upper_bound) {
-      nodes.push(strike);
+    if (strike != null && strike > lower && strike < upper) {
+      knots.push(strike);
     }
   }
-  let spot = search.lower_bound;
-  while (spot < search.upper_bound) {
-    spot = Math.min(spot + step, search.upper_bound);
-    nodes.push(spot);
-  }
-  const finite = nodes.filter((value) => Number.isFinite(value)).sort((left, right) => left - right);
-  const unique: number[] = [];
-  for (const value of finite) {
-    const previous = unique[unique.length - 1];
-    if (previous == null || Math.abs(previous - value) > NODE_DEDUPE) {
-      unique.push(value);
+  for (const node of search.nodes ?? []) {
+    if (node > lower && node < upper) {
+      knots.push(node);
     }
   }
-  return unique;
+  return knots;
 }
 
-function deltaAt(strategy: OptionStrategy, price: number): number | null {
-  try {
-    const delta = strategy.greeksAt(price).delta;
-    return Number.isFinite(delta) ? delta : null;
-  } catch {
-    return null;
-  }
-}
-
-/** A slope sign change inside one sample can hide two roots. Insert that turning price. */
-function turningNodes(
-  strategy: OptionStrategy,
-  nodes: readonly number[],
+/** Bisection of a sign change. `leftValue` and `rightValue` are already known and of opposite sign. */
+function bisectSignChange(
+  evaluate: (price: number) => number,
+  left: number,
+  right: number,
+  leftValue: number,
   tolerance: number,
   maxIterations: number,
-): number[] {
-  const extra: number[] = [];
-  for (let index = 1; index < nodes.length; index += 1) {
-    const left = nodes[index - 1]!;
-    const right = nodes[index]!;
-    if (!(right > left + tolerance)) {
-      continue;
+): number {
+  let lower = left;
+  let upper = right;
+  const lowerSign = sign(leftValue);
+  for (let iteration = 0; iteration < maxIterations && upper - lower > tolerance; iteration += 1) {
+    const mid = (lower + upper) / 2;
+    const value = evaluate(mid);
+    if (!Number.isFinite(value) || value === 0) {
+      return mid;
     }
-    const leftDelta = deltaAt(strategy, left);
-    const rightDelta = deltaAt(strategy, right);
-    if (leftDelta == null || rightDelta == null) {
-      continue;
-    }
-    if (Math.abs(leftDelta) <= tolerance || Math.abs(rightDelta) <= tolerance || Math.sign(leftDelta) === Math.sign(rightDelta)) {
-      continue;
-    }
-    try {
-      extra.push(refineBracketedRoot(
-        left,
-        right,
-        (price) => {
-          const delta = deltaAt(strategy, price);
-          if (delta == null) {
-            fail('invalid_analysis_input', 'delta is unavailable while refining a turning point');
-          }
-          return delta;
-        },
-        Math.max(tolerance, 1e-8),
-        maxIterations,
-      ));
-    } catch {
-      // This span did not converge. The coarse samples still stand.
+    if (sign(value) === lowerSign) {
+      lower = mid;
+    } else {
+      upper = mid;
     }
   }
-  return extra;
+  return (lower + upper) / 2;
 }
 
-function mergeNodes(nodes: readonly number[], extra: readonly number[]): number[] {
-  const finite = [...nodes, ...extra].filter((value) => Number.isFinite(value)).sort((left, right) => left - right);
-  const unique: number[] = [];
-  for (const value of finite) {
-    const previous = unique[unique.length - 1];
-    if (previous == null || Math.abs(previous - value) > NODE_DEDUPE) {
-      unique.push(value);
+function pnlCharacteristics(
+  strategy: OptionStrategy,
+  evaluator: PnlEvaluator,
+  window: { lower: number; upper: number },
+  search: PriceSearch,
+  limits: SearchLimits,
+): PnlCharacteristics {
+  const { lower, upper } = window;
+  const { tolerance, maxIterations } = limits;
+  const pnl = (price: number) => evaluator.safePnlAt(price);
+  // Every leg already expired: the payoff is piecewise linear between strikes,
+  // so the knots alone give exact extremes and break-evens.
+  const linear = strategy.positions.every((position) => (position.valuation_years ?? 0) <= 0);
+  let nodes: PnlNode[];
+  if (linear) {
+    nodes = sortedUnique(windowKnots(strategy, search, lower, upper)).map((at) => ({ at, pnl: pnl(at) }));
+  } else {
+    const count = limits.samples;
+    const step = (upper - lower) / (count - 1);
+    const grid: number[] = windowKnots(strategy, search, lower, upper);
+    for (let index = 1; index < count - 1; index += 1) {
+      grid.push(lower + index * step);
+    }
+    const slope = (price: number, value: number) => (pnl(price + DERIVATIVE_BUMP) - value) / DERIVATIVE_BUMP;
+    const slopeSign = (value: number) => (Math.abs(value) <= tolerance ? 0 : sign(value));
+    nodes = [];
+    const extrema: number[] = [];
+    let previous: { at: number; sign: -1 | 1 } | null = null;
+    for (const at of sortedUnique(grid)) {
+      const value = pnl(at);
+      if (!Number.isFinite(value)) {
+        previous = null;
+        continue;
+      }
+      nodes.push({ at, pnl: value });
+      const gradient = slope(at, value);
+      if (!Number.isFinite(gradient)) {
+        previous = null;
+        continue;
+      }
+      const current = slopeSign(gradient);
+      if (current === 0) {
+        continue;
+      }
+      if (previous != null && previous.sign !== current) {
+        extrema.push(bisectSignChange(
+          (price) => {
+            const gradientAt = slope(price, pnl(price));
+            return Math.abs(gradientAt) <= tolerance ? 0 : gradientAt;
+          },
+          previous.at,
+          at,
+          previous.sign,
+          tolerance,
+          maxIterations,
+        ));
+      }
+      previous = { at, sign: current };
+    }
+    for (const at of extrema) {
+      const value = pnl(at);
+      if (Number.isFinite(value)) {
+        nodes.push({ at, pnl: value });
+      }
+    }
+    nodes.sort((left, right) => left.at - right.at);
+  }
+
+  const points: DirectedRoot[] = [];
+  const duplicateGap = Math.max(tolerance, 1e-4);
+  let last: PnlNode | null = null;
+  let firstZero: number | null = null;
+  for (const node of nodes) {
+    const current = sign(node.pnl);
+    if (current === 0) {
+      if (last != null && firstZero == null) {
+        firstZero = node.at;
+      }
+      continue;
+    }
+    const lastSign = last == null ? 0 : sign(last.pnl);
+    if (last != null && lastSign !== current) {
+      const at = firstZero ?? (linear
+        ? last.at - (last.pnl * (node.at - last.at)) / (node.pnl - last.pnl)
+        : bisectSignChange(pnl, last.at, node.at, last.pnl, tolerance, maxIterations));
+      const previous = points[points.length - 1];
+      if (previous == null || Math.abs(previous.at - at) > duplicateGap) {
+        points.push({ at, direction: current > lastSign ? 1 : -1 });
+      }
+    }
+    last = node;
+    firstZero = null;
+  }
+
+  let maxSpot = lower;
+  let maxValue = Number.NEGATIVE_INFINITY;
+  let minValue = Number.POSITIVE_INFINITY;
+  for (const node of nodes) {
+    if (node.pnl > maxValue) {
+      maxSpot = node.at;
+      maxValue = node.pnl;
+    }
+    if (node.pnl < minValue) {
+      minValue = node.pnl;
     }
   }
-  return unique;
+  if (nodes.length === 0) {
+    fail('invalid_analysis_input', 'PnL is unavailable across the whole price window');
+  }
+  return { lower, upper, nodes, points, maxSpot, maxValue, minValue };
 }
 
 function terminalSlopes(strategy: OptionStrategy): { lower: number; upper: number } {
@@ -458,14 +656,14 @@ function terminalSlopes(strategy: OptionStrategy): { lower: number; upper: numbe
 }
 
 function profitRegions(
-  strategy: OptionStrategy,
-  search: PriceSearch,
-  points: DirectedRoot[],
+  evaluator: PnlEvaluator,
+  scan: PnlCharacteristics,
   tolerance: number,
 ): { regions: ProfitRegion[]; status: RangeStatus } {
+  const points = scan.points;
   if (points.length === 0) {
-    const mid = (search.lower_bound + search.upper_bound) / 2;
-    const pnl = strategy.pnlAt(mid);
+    const mid = (scan.lower + scan.upper) / 2;
+    const pnl = evaluator.pnlAt(mid);
     const status: RangeStatus = pnl > tolerance
       ? 'no_root_profit'
       : pnl < -tolerance
@@ -475,8 +673,8 @@ function profitRegions(
       status,
       regions: status === 'no_root_profit'
         ? [{
-          lower: search.lower_bound,
-          upper: search.upper_bound,
+          lower: scan.lower,
+          upper: scan.upper,
           lower_is_window: true,
           upper_is_window: true,
         }]
@@ -486,23 +684,23 @@ function profitRegions(
 
   const regions: ProfitRegion[] = [];
   let inProfit = points[0]!.direction < 0;
-  let left = search.lower_bound;
+  let left = scan.lower;
   for (const point of points) {
     if (inProfit && point.at > left) {
       regions.push({
         lower: left,
         upper: point.at,
-        lower_is_window: Math.abs(left - search.lower_bound) <= NODE_DEDUPE,
+        lower_is_window: Math.abs(left - scan.lower) <= NODE_DEDUPE,
         upper_is_window: false,
       });
     }
     inProfit = !inProfit;
     left = point.at;
   }
-  if (inProfit && search.upper_bound > left) {
+  if (inProfit && scan.upper > left) {
     regions.push({
       lower: left,
-      upper: search.upper_bound,
+      upper: scan.upper,
       lower_is_window: false,
       upper_is_window: true,
     });
@@ -510,39 +708,17 @@ function profitRegions(
   return { regions, status: 'roots' };
 }
 
-function breakEvenSection(strategy: OptionStrategy, search: PriceSearch): BreakEvenSection {
-  const { step, tolerance, maxIterations, maxSamples } = validateSearch(search);
-  const sampled = searchNodes(strategy, search, step);
-  const nodes = mergeNodes(sampled, turningNodes(strategy, sampled, tolerance, maxIterations));
-  if (nodes.length > maxSamples) {
-    fail('invalid_analysis_input', 'break-even node count exceeds max_samples; raise the budget or widen scan_step');
-  }
-  const touches = nodes.filter((price) => Math.abs(strategy.pnlAt(price)) <= tolerance);
-  const directed = polishedDirectedBreakEvens({
-    prices: nodes,
-    evaluate: (price) => {
-      try {
-        return strategy.pnlAt(price);
-      } catch {
-        return Number.NaN;
-      }
-    },
-    tolerance,
-    maxIterations,
-  });
-  const duplicateGap = Math.max(tolerance, 1e-4);
-  const points: DirectedRoot[] = [];
-  for (const point of directed) {
-    const previous = points[points.length - 1];
-    if (previous != null && Math.abs(previous.at - point.at) <= duplicateGap) {
-      continue;
-    }
-    points.push({ at: point.at, direction: point.direction });
-  }
-  const { regions, status } = profitRegions(strategy, search, points, tolerance);
+function breakEvenSection(
+  strategy: OptionStrategy,
+  evaluator: PnlEvaluator,
+  scan: PnlCharacteristics,
+  tolerance: number,
+): BreakEvenSection {
+  const touches = scan.nodes.filter((node) => Math.abs(node.pnl) <= tolerance).map((node) => node.at);
+  const { regions, status } = profitRegions(evaluator, scan, tolerance);
   const slopes = terminalSlopes(strategy);
   return {
-    points,
+    points: scan.points.map((point) => ({ at: point.at, direction: point.direction })),
     touches,
     profit_regions: regions,
     range_status: status,
@@ -553,43 +729,14 @@ function breakEvenSection(strategy: OptionStrategy, search: PriceSearch): BreakE
   };
 }
 
-function refinedExtrema(strategy: OptionStrategy, search: PriceSearch): {
-  maxSpot: number;
-  maxValue: number;
-  minSpot: number;
-  minValue: number;
-  tolerance: number;
-} {
-  const { step, tolerance, maxIterations } = validateSearch(search);
-  const coarse = scanRangeExtrema(search.lower_bound, search.upper_bound, step, (price) => strategy.pnlAt(price));
-  let maxSpot = coarse.maxSpot;
-  let maxValue = coarse.maxValue;
-  let minSpot = coarse.minSpot;
-  let minValue = coarse.minValue;
-  const sampled = searchNodes(strategy, search, step);
-  for (const price of turningNodes(strategy, sampled, tolerance, maxIterations)) {
-    const value = strategy.pnlAt(price);
-    if (value > maxValue) {
-      maxSpot = price;
-      maxValue = value;
-    }
-    if (value < minValue) {
-      minSpot = price;
-      minValue = value;
-    }
-  }
-  return { maxSpot, maxValue, minSpot, minValue, tolerance };
-}
-
-function peakSection(strategy: OptionStrategy, search: PriceSearch): PeakSection {
-  const extrema = refinedExtrema(strategy, search);
+function peakSection(scan: PnlCharacteristics, tolerance: number): PeakSection {
   return {
-    spot: extrema.maxSpot,
-    pnl: extrema.maxValue,
-    at_boundary: Math.abs(extrema.maxSpot - search.lower_bound) <= extrema.tolerance
-      || Math.abs(extrema.maxSpot - search.upper_bound) <= extrema.tolerance,
+    spot: scan.maxSpot,
+    pnl: scan.maxValue,
+    at_boundary: Math.abs(scan.maxSpot - scan.lower) <= tolerance
+      || Math.abs(scan.maxSpot - scan.upper) <= tolerance,
     window_limited: true,
-    non_positive: extrema.maxValue <= extrema.tolerance,
+    non_positive: scan.maxValue <= tolerance,
   };
 }
 
@@ -597,9 +744,8 @@ function fillProbability(
   analysis: StrategyAnalysis,
   input: StrategyAnalysisInput,
   options: StrategyAnalysisOptions,
-  strategy: OptionStrategy,
-  search: PriceSearch,
-  section: BreakEvenSection,
+  evaluator: PnlEvaluator,
+  scan: PnlCharacteristics,
 ): void {
   const request = options.probability;
   if (request == null
@@ -611,15 +757,14 @@ function fillProbability(
     analysis.probability_status = 'unavailable';
     return;
   }
-  const extrema = refinedExtrema(strategy, search);
   analysis.probability = chanceOfProfit({
     spot: input.underlying_price,
     days: request.horizon_days,
     volatility: request.volatility,
-    breakevens: section.points,
-    maxProfit: extrema.maxValue,
-    minPnl: extrema.minValue,
-    pnlWithoutBreakEven: strategy.pnlAt(input.underlying_price),
+    breakevens: scan.points,
+    maxProfit: scan.maxValue,
+    minPnl: scan.minValue,
+    pnlWithoutBreakEven: evaluator.pnlAt(input.underlying_price),
   });
   analysis.probability_status = 'ok';
 }
@@ -710,8 +855,9 @@ function analyzeInner(
   const book = resolveBook(input);
   const strategy = buildStrategy(input, book);
   const analysis = emptyAnalysis(book);
+  const evaluator = new PnlEvaluator(strategy);
   if (wants('mark')) {
-    fillMark(analysis, input, strategy, book);
+    fillMark(analysis, input, evaluator, book);
   }
   if (wants('greeks')) {
     analysis.greeks = strategy.greeksAt(input.underlying_price);
@@ -723,31 +869,10 @@ function analyzeInner(
       fail('invalid_analysis_input', 'price_search is required for break_even, curve, peak, or probability');
     }
     const limits = validateSearch(search);
-    if (sampleCount(search.lower_bound, search.upper_bound, limits.step) > limits.maxSamples) {
-      if (wants('break_even')) {
-        analysis.break_even_status = 'budget_exhausted';
-      }
-      if (wants('curve')) {
+    if (wants('curve')) {
+      if (sampleCount(search.lower_bound, search.upper_bound, limits.step) > limits.maxSamples) {
         analysis.curve_status = 'budget_exhausted';
-      }
-      if (wants('peak')) {
-        analysis.peak_status = 'budget_exhausted';
-      }
-      if (wants('probability')) {
-        analysis.probability_status = 'budget_exhausted';
-      }
-    } else {
-      if (wants('break_even') || wants('probability')) {
-        const section = breakEvenSection(strategy, search);
-        if (wants('probability')) {
-          fillProbability(analysis, input, options, strategy, search, section);
-        }
-        if (wants('break_even')) {
-          analysis.break_even = section;
-          analysis.break_even_status = 'ok';
-        }
-      }
-      if (wants('curve')) {
+      } else {
         analysis.curve = strategy.sampleCurve({
           lower_bound: search.lower_bound,
           upper_bound: search.upper_bound,
@@ -755,9 +880,32 @@ function analyzeInner(
         });
         analysis.curve_status = 'ok';
       }
-      if (wants('peak')) {
-        analysis.peak = peakSection(strategy, search);
-        analysis.peak_status = 'ok';
+    }
+    if (wants('break_even') || wants('peak') || wants('probability')) {
+      if (limits.samples > limits.maxSamples) {
+        if (wants('break_even')) {
+          analysis.break_even_status = 'budget_exhausted';
+        }
+        if (wants('peak')) {
+          analysis.peak_status = 'budget_exhausted';
+        }
+        if (wants('probability')) {
+          analysis.probability_status = 'budget_exhausted';
+        }
+      } else {
+        const window = scanWindow(strategy, input, search);
+        const scan = pnlCharacteristics(strategy, evaluator, window, search, limits);
+        if (wants('break_even')) {
+          analysis.break_even = breakEvenSection(strategy, evaluator, scan, limits.tolerance);
+          analysis.break_even_status = 'ok';
+        }
+        if (wants('peak')) {
+          analysis.peak = peakSection(scan, limits.tolerance);
+          analysis.peak_status = 'ok';
+        }
+        if (wants('probability')) {
+          fillProbability(analysis, input, options, evaluator, scan);
+        }
       }
     }
   }
@@ -769,7 +917,7 @@ function analyzeInner(
     const section = findThetaZero(search, (timestamp) => {
       try {
         const timed: StrategyAnalysisInput = { ...input, evaluation_time: timestamp, positions: input.positions.map((position) => ({ ...position, snapshot: { ...position.snapshot } })) };
-        return buildStrategy(timed, book).greeksAt(input.underlying_price).theta;
+        return buildStrategy(timed, book).greekAt(input.underlying_price, 'theta');
       } catch {
         return null;
       }
@@ -814,4 +962,88 @@ export function analyzeStrategy(
   options: StrategyAnalysisOptions = {},
 ): StrategyAnalysis {
   return analyzeInner(input, options, true);
+}
+
+export type CalibratePositionsToMarkInput = {
+  underlying_price: number;
+  evaluation_time: string;
+  /** Treasury curve used for each leg's rate. Absent uses the active curve, like `OptionStrategy.prepare`. */
+  rate_curve?: readonly RiskFreeRatePoint[] | null;
+};
+
+/** Two-sided mid when bid and ask are both positive, else a positive mark, else null. */
+function calibrationTarget(position: OptionPosition): number | null {
+  const quote = position.snapshot?.quote;
+  if (quote == null) {
+    return null;
+  }
+  const { bid, ask, mark } = quote;
+  if (bid != null && ask != null && Number.isFinite(bid) && Number.isFinite(ask) && bid > 0 && ask > 0) {
+    return (bid + ask) / 2;
+  }
+  if (mark != null && Number.isFinite(mark) && mark > 0) {
+    return mark;
+  }
+  return null;
+}
+
+/**
+ * Copies of `positions` whose `snapshot.implied_volatility` is re-solved with
+ * `pricing.calibrateIvToMark` (dividend yield 0) against each leg's quote.
+ * The target is the two-sided mid, else a positive mark; a leg without either,
+ * an unparsable contract, or an unbracketable mark keeps its provider IV.
+ * Years and rates follow `OptionStrategy`: expiration close minus `evaluation_time`,
+ * and `rate_curve` (or the active curve) at those years.
+ */
+export function calibratePositionsToMark(
+  positions: readonly OptionPosition[],
+  input: CalibratePositionsToMarkInput,
+): OptionPosition[] {
+  let curve: readonly RiskFreeRatePoint[] = activeRiskFreeRateCurve();
+  if (input.rate_curve != null) {
+    if (input.rate_curve.length < 2) {
+      fail('invalid_analysis_input', 'rate_curve must contain at least two points');
+    }
+    let previousYears = Number.NEGATIVE_INFINITY;
+    for (const point of input.rate_curve) {
+      if (!Number.isFinite(point.years) || point.years <= previousYears) {
+        fail('invalid_analysis_input', `rate_curve years must be finite and strictly increasing: ${point.years}`);
+      }
+      if (!Number.isFinite(point.rate) || point.rate <= 0 || point.rate >= 1) {
+        fail('invalid_analysis_input', `rate_curve rate must be in (0, 1): ${point.rate}`);
+      }
+      previousYears = point.years;
+    }
+    curve = input.rate_curve;
+  }
+  const evaluationTime = input.evaluation_time.trim();
+  return positions.map((position) => {
+    const target = calibrationTarget(position);
+    const contract = canonicalContract(position);
+    if (target == null || contract == null) {
+      return position;
+    }
+    let years: number;
+    try {
+      years = timeExpiration.years(contract.expiration_date, evaluationTime);
+    } catch {
+      return position;
+    }
+    const fallbackIv = position.snapshot.implied_volatility ?? null;
+    const quotedSpot = position.snapshot.underlying_price;
+    const impliedVolatility = calibrateIvToMark({
+      // The spot the quote was taken against (e.g. the close off hours), else the book spot.
+      spot: quotedSpot != null && Number.isFinite(quotedSpot) && quotedSpot > 0 ? quotedSpot : input.underlying_price,
+      strike: contract.strike,
+      years,
+      rate: rateOnCurve(curve, years),
+      optionRight: contract.option_right,
+      mark: target,
+      fallbackIv,
+    });
+    return {
+      ...position,
+      snapshot: { ...position.snapshot, implied_volatility: impliedVolatility },
+    };
+  });
 }

@@ -12,6 +12,7 @@
     "fixtures/support/numeric/numeric-functions.json",
     "fixtures/support/payoff/payoff-functions.json",
     "fixtures/support/pricing/pineify-black-scholes-pricing.json",
+    "fixtures/support/pricing/calibrate-iv-to-mark.json",
     "fixtures/support/pricing/value-components.json",
     "fixtures/support/probability/expiry-range-probability.json",
     "fixtures/support/urls/optionstrat-roundtrip.json"

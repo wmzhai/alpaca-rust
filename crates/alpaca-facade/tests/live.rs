@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use alpaca_data::cache::CachedClient;
 use alpaca_data::{Client, options::preferred_feed, stocks::SnapshotsRequest};
-use alpaca_facade::{AlpacaData, AlpacaDataConfig, map_snapshot, map_snapshots};
+use alpaca_facade::{AlpacaData, map_snapshot, map_snapshots};
 use alpaca_option::url;
 use rust_decimal::Decimal;
 
@@ -176,10 +176,7 @@ fn live_client() -> Client {
 }
 
 fn live_facade() -> AlpacaData {
-    AlpacaData::with_raw(
-        CachedClient::new(live_client()),
-        AlpacaDataConfig::default(),
-    )
+    AlpacaData::with_raw(CachedClient::new(live_client()))
 }
 
 #[tokio::test]
@@ -192,7 +189,7 @@ async fn map_snapshot_uses_live_alpaca_snapshot() {
     let stock_prices = fetch_live_stock_prices(&[symbol.as_str()]).await;
     let underlying_price = stock_prices.get(&symbol).copied();
 
-    let mapped = map_snapshot(occ_symbol, snapshot, underlying_price, Some(0.0))
+    let mapped = map_snapshot(occ_symbol, snapshot, underlying_price)
         .expect("live snapshot should map into core snapshot");
 
     assert_eq!(mapped.contract.occ_symbol, *occ_symbol);
@@ -215,7 +212,7 @@ async fn map_snapshot_uses_live_alpaca_snapshot() {
 async fn map_snapshots_sorts_live_symbols() {
     let (symbol, snapshots) = discover_live_snapshots(8).await;
     let stock_prices = fetch_live_stock_prices(&[symbol.as_str()]).await;
-    let mapped = map_snapshots(&snapshots, Some(&stock_prices), Some(0.0))
+    let mapped = map_snapshots(&snapshots, Some(&stock_prices))
         .expect("live snapshots map should convert");
 
     assert!(mapped.len() >= 2, "need at least two live mapped snapshots");
@@ -241,7 +238,7 @@ async fn map_live_snapshots_fetches_underlying_prices() {
     let expected_price = stock_prices.get(&symbol).copied();
 
     let mapped = live_facade()
-        .map_live_snapshots(&snapshots, None, Some(0.0))
+        .map_live_snapshots(&snapshots, None)
         .await
         .expect("live snapshots map should enrich underlying prices");
 
@@ -372,7 +369,7 @@ async fn map_snapshots_accepts_brk_b_display_symbol_prices() {
         .copied()
         .expect("BRK.B stock price should exist");
 
-    let mapped = map_snapshots(&snapshots, Some(&stock_prices), Some(0.0))
+    let mapped = map_snapshots(&snapshots, Some(&stock_prices))
         .expect("BRK.B live snapshots should map");
 
     assert!(
